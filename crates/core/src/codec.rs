@@ -1,5 +1,6 @@
 //! Компактний двійковий запис значень (для size() і передачі).
 use crate::quant::{QuantBlock4, QuantBlock8};
+use crate::quantum::Reg;
 use crate::value::Value;
 
 fn put(mut n: u64, o: &mut Vec<u8>) {
@@ -69,6 +70,14 @@ pub fn enc(v: &Value, o: &mut Vec<u8>, depth: usize) -> Result<(), String> {
                 o.extend_from_slice(&(*p as f32).to_be_bytes());
             }
         }
+        Value::Qubits(r) => {
+            o.push(9);
+            o.push(r.qubits() as u8);
+            for (re, im) in r.amps() {
+                o.extend_from_slice(&re.to_be_bytes());
+                o.extend_from_slice(&im.to_be_bytes());
+            }
+        }
     }
     Ok(())
 }
@@ -112,6 +121,14 @@ pub fn dec(r: &mut &[u8], depth: usize) -> Option<Value> {
                 l.push((v, f32::from_be_bytes(take(r, 4)?.try_into().ok()?) as f64));
             }
             Value::maybe(l).ok()?
+        }
+        9 => {
+            let n = take(r, 1)?[0] as u32;
+            // Довжина перевіряється до виділення пам'яті
+            let b = take(r, 16usize.checked_mul(1usize.checked_shl(n)?)?)?;
+            let f = |b: &[u8]| Some(f64::from_be_bytes(b.try_into().ok()?));
+            let amp = b.chunks(16).map(|c| Some((f(&c[..8])?, f(&c[8..])?))).collect::<Option<Vec<_>>>()?;
+            Value::Qubits(Reg::from_amps(amp)?.into())
         }
         _ => return None,
     })

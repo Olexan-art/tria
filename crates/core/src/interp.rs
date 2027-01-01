@@ -7,6 +7,7 @@ use crate::quant::{
     qadd, qdot, qget, qlen, qmax, qmean, qmin, qscale, qsum, QuantBlock4, QuantBlock8,
     MAX_QUANT_LEN,
 };
+use crate::quantum::{self, Reg};
 use crate::space::{Coord, Key, Point, Space, SpaceState};
 use crate::value::{Value, MAX_STATES};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -52,6 +53,10 @@ impl VarMeta {
         self.prev = old;
         self.ver = self.ver.saturating_add(1);
         self.written_ms = now_ms;
+        // Великий регістр займає мегабайти: історія тримає лише поточний стан
+        if matches!(&new, Value::Qubits(r) if r.qubits() > 12) {
+            self.history.clear();
+        }
         if self.history.len() >= MAX_HISTORY {
             self.history.pop_front();
         }
@@ -745,6 +750,14 @@ impl Interp {
                 }
                 Value::maybe(out)
             }
+            ("mark", Value::Qubits(mut r)) => {
+                Arc::make_mut(&mut r).mark(|i| truthy(&self.arrow(body, Value::Int(i))?))?;
+                Ok(Value::Qubits(r))
+            }
+            ("permute", Value::Qubits(mut r)) => {
+                Arc::make_mut(&mut r).permute(|i| self.arrow(body, Value::Int(i)))?;
+                Ok(Value::Qubits(r))
+            }
             (op, v) => Err(format!("{}() не працює з {}", op, v.type_name())),
         }
     }
@@ -790,8 +803,11 @@ impl Interp {
                 Ctl::Break => Err("break поза циклом".into()),
             };
         }
-        if ["print", "listen", "collapse", "seed", "now", "now_ms"].contains(&n) {
+        if ["print", "listen", "collapse", "seed", "now", "now_ms", "measure", "observe"].contains(&n) {
             self.pure(&format!("викликати {}()", n))?;
+        }
+        if quantum::is_gate(n) {
+            return quantum::gate(n, a);
         }
         Ok(match (n, a.as_slice()) {
             ("sum" | "avg" | "min" | "max" | "count" | "any" | "all", [Value::List(l)]) => fold(n, l)?,
@@ -872,7 +888,21 @@ impl Interp {
             ("div", [Value::Int(_), Value::Int(0)]) => return Err("ділення на нуль".into()),
             ("div", [Value::Int(a), Value::Int(b)]) => Value::Int(a.checked_div(*b).ok_or("переповнення цілого числа")?),
             ("bit", [Value::Int(a), Value::Int(k)]) if (0..64).contains(k) => Value::Int(a >> k & 1),
-            ("map" | "filter", _) => return Err(format!("{}(значення, x => вираз): потрібна стрілка", n)),
+            ("qubits", [Value::Int(n)]) => Value::Qubits(Reg::new(*n, 0)?.into()),
+            ("qubits", [Value::Int(n), Value::Int(k)]) => Value::Qubits(Reg::new(*n, *k)?.into()),
+            ("len", [Value::Qubits(r)]) => Value::Int(r.qubits() as i64),
+            ("amps", [Value::Qubits(r)]) => {
+                Value::List(r.amps().iter().map(|a| Value::List(vec![Value::Float(a.0), Value::Float(a.1)])).collect())
+            }
+            ("outcomes", [Value::Qubits(r)]) => r.outcomes(None)?,
+            ("outcomes", [Value::Qubits(r), Value::List(l)]) => r.outcomes(Some(l))?,
+            ("measure", [Value::Qubits(r)]) => Value::Int(r.sample(self.random())),
+            ("observe", [Value::Qubits(r), q]) => {
+                let (bit, after) = r.observe(q, self.random())?;
+                Value::List(vec![Value::Int(bit), Value::Qubits(after.into())])
+            }
+            ("entanglement", [Value::Qubits(r), q]) => Value::Float(r.entanglement(q)?),
+            ("map" | "filter" | "mark" | "permute", _) => return Err(format!("{}(значення, x => вираз): потрібна стрілка", n)),
             ("text", [v]) => Value::Str(v.to_string()),
             ("type", [v]) => Value::Str(v.type_name().into()),
             ("now", []) => Value::Int(unix().as_secs() as i64),
@@ -946,7 +976,7 @@ impl Interp {
                 | "now_ms" | "seed" | "quant8" | "quant4" | "dequant" | "qdot" | "qsum" | "qmean" | "qmin" | "qmax"
                 | "collapse" | "likely" | "chance" | "expect" | "entropy" | "sum" | "avg" | "min" | "max" | "count"
                 | "any" | "all" | "join" | "point" | "computed" | "pi" | "sqrt" | "sin" | "cos" | "abs" | "floor"
-                | "round" | "div" | "bit",
+                | "round" | "div" | "bit" | "qubits" | "amps" | "outcomes" | "measure" | "observe" | "entanglement",
                 _,
             ) => return Err(format!("{}(): не ті аргументи", n)),
             _ => return Err(format!("функції '{}' немає", n)),

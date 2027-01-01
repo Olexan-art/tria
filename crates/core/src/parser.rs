@@ -38,7 +38,7 @@ pub enum Expr {
 type Args = (Vec<Expr>, Option<(String, Expr)>);
 
 /// Функції, останнім аргументом яких є стрілка `x => вираз`.
-const ARROWS: &[&str] = &["map", "filter"];
+const ARROWS: &[&str] = &["map", "filter", "mark", "permute"];
 
 /// Один індекс: `5`, `0..9` або зсув по осі `час: час-1`.
 #[derive(Clone, Debug)]
