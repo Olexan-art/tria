@@ -108,7 +108,7 @@ pub struct SpaceState {
     /// Журнал читань (що, хто); у `readers` розкладається лише перед зміною.
     reads: Vec<Vec<(Key, Key)>>,
     /// Які правила читали цю глобальну змінну.
-    globals: HashMap<String, HashSet<usize>>,
+    globals: HashMap<String, HashSet<usize>, Build>,
     pub here: Vec<Option<(Arc<Space>, Point)>>,
     pub stack: Vec<Key>,
     pub active: KeySet,
@@ -163,6 +163,9 @@ impl SpaceState {
         }
     }
     pub fn global_changed(&mut self, n: &str) {
+        if self.globals.is_empty() {
+            return;
+        }
         // Забуваємо лише правила, що читали змінну, і ті, що читали їх
         let Some(mut hit) = self.globals.remove(n) else { return };
         self.thaw();

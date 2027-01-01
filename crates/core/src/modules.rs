@@ -225,6 +225,7 @@ impl Rename<'_> {
                 let b = b.as_ref().map(|b| self.block(b, [])).transpose()?;
                 Kind::If(self.expr(c)?, self.block(a, [])?, b)
             }
+            Kind::Try(a, n, b) => Kind::Try(self.block(a, [])?, n.clone(), self.block(b, n.iter().map(|n| n.to_string()))?),
             Kind::While(c, b) => Kind::While(self.expr(c)?, self.block(b, [])?),
             Kind::For(n, e, b) => Kind::For(n.clone(), self.expr(e)?, self.block(b, [n.to_string()])?),
             Kind::Return(e) => Kind::Return(e.as_ref().map(|e| self.expr(e)).transpose()?),
@@ -263,6 +264,7 @@ impl Rename<'_> {
             Expr::Bin(op, a, b) => Expr::Bin(op, go(a)?, go(b)?),
             Expr::If(c, a, b) => Expr::If(go(c)?, go(a)?, go(b)?),
             Expr::Each(op, a, v, b) => Expr::Each(op, go(a)?, v.clone(), go(b)?),
+            Expr::Try(a, n, b) => Expr::Try(go(a)?, n.clone(), go(b)?),
             Expr::Call(n, l) => {
                 let f = match n.split_once('.') {
                     Some((a, f)) => match self.module(a) {

@@ -1,4 +1,4 @@
-# TRIA Language Specification (v0.11)
+# TRIA Language Specification (v0.12)
 
 > **Audience:** Human developers and AI coding agents.
 > Read this specification to write valid, idiomatic, bug-free `.tria` programs on the first try.
@@ -49,7 +49,7 @@ A program that exceeds a limit is stopped with exit code `3`. Ordinary errors gi
 - **Line-Oriented Statements:** **Exactly ONE statement per line.** Semicolons are NOT used. Writing `let a = 1 let b = 2` on one line is a syntax error.
 - **Identifiers:** Start with an alphabetic Unicode character or `_`, followed by alphanumeric Unicode characters or `_`. Cyrillic and other Unicode scripts are fully supported.
 - **Reserved Keywords:**
-  `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`, `space`, `burst`, `import`
+  `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`, `space`, `burst`, `import`, `try`
 - **Literals:**
   - `int`: 64-bit signed integer (`0`, `42`, `-7`). Overflow raises a runtime error.
   - `float`: 64-bit IEEE-754 float (`3.14`, `0.5`).
@@ -71,6 +71,7 @@ stmt        = "let" IDENT "=" expr
             | "fn" IDENT "(" [ param_list ] ")" block
             | "on" IDENT block
             | "if" expr block [ "else" ( "if" expr block ... | block ) ]
+            | "try" block "else" [ IDENT ] block
             | "while" expr block
             | "for" IDENT "in" expr block
             | "return" [ expr ]
@@ -93,7 +94,7 @@ param_list  = IDENT { "," IDENT } ;
 
 expr        = or_expr { "|>" IDENT [ "(" [ call_args ] ")" ] } ;
 call_args   = expr_list | [ expr_list "," ] arrow ;
-arrow       = IDENT "=>" expr ;              (* only for map, filter, mark, permute *)
+arrow       = IDENT "=>" expr ;              (* only for map, filter, sort, mark, permute *)
 or_expr     = and_expr { "or" and_expr } ;
 and_expr    = eq_expr  { "and" eq_expr } ;
 eq_expr     = cmp_expr { ( "==" | "!=" ) cmp_expr } ;
@@ -110,6 +111,7 @@ primary     = INT | FLOAT | TEXT | "true" | "false" | "nil"
             | ( "near" | "around" ) "(" IDENT [ indexes ] { "," IDENT } ")"
             | "burst" "{" expr ":" expr { "," expr ":" expr } "}"
             | "if" expr "{" expr "}" "else" ( "{" expr "}" | "if" ... )
+            | "try" "{" expr "}" "else" [ IDENT ] "{" expr "}"
             | "(" expr ")"
             | "[" [ expr_list ] "]"
             | "{" [ key ":" expr { "," key ":" expr } ] "}"   (* key = IDENT or expr *)
@@ -386,7 +388,7 @@ let total = [3, 1, 2]
   |> sum()                 # 50
 ```
 
-- An arrow `x => expr` is allowed only as the last argument of `map`, `filter`, `mark`, `permute`. It is not a value: it cannot be stored or passed to your own function.
+- An arrow `x => expr` is allowed only as the last argument of `map`, `filter`, `sort`, `mark`, `permute`. It is not a value: it cannot be stored or passed to your own function.
 - The arrow variable hides any variable, axis or cell with the same name inside the body only.
 - **On `maybe`:** `map` transforms every state as a whole; `filter` conditions the distribution on the predicate and renormalizes (an error if nothing is left).
 
@@ -454,7 +456,7 @@ for key in user { print(key, user[key]) }
 | `split(s, sep)`, `join(list, sep)`, `trim(s)`, `upper(s)`, `lower(s)`, `replace(s, a, b)` | |
 | `contains(text, part)`, `contains(list, v)` | `bool` |
 | `slice(x, from, to)` | Part of a `text` or `list`, `to` excluded |
-| `sort(list)` | Ascending; all numbers or all text |
+| `sort(list)`, `sort(list, x => key)` | Ascending, stable; the values or keys are all numbers or all text |
 | `num(text)` | `int`, `float` or `nil` if it is not a number |
 
 ## 18. Modules
@@ -479,8 +481,29 @@ print(geo.area(3, 4), geo.scale)
 
 They are not allowed inside space rules, and `--safe` disables file access.
 
-## 20. Performance Notes
+## 20. Errors: `try` and `fail`
 
-- Functions that change only their own variables (numbers, text, lists, maps, calls to similar functions) are translated once and run several times faster. Put hot loops in such a function instead of the top level: a function that assigns to a global variable, prints, reads a space or contains an arrow runs on the ordinary path.
+```tria
+let price = try { num(read_file("price.txt")) * 2 } else { 0 }
+
+try {
+  if price < 10 { fail("too cheap: " + price) }
+  print("ok")
+} else reason {
+  print("skipped:", reason)      # skipped: too cheap: 0
+}
+```
+
+- `else` is required. The optional name after it holds the reason as `text`, without line numbers.
+- `fail(message)` raises an error that `try` can catch. Uncaught, it stops the program like any other error.
+- Changes made before the error stay. `return` and `break` inside `try` work as usual.
+- The expression form works anywhere, including space rules and arrows.
+- `--mem` and `--time` limits cannot be caught.
+- A rule fails only if it actually reads a `let` that could not be computed.
+
+## 21. Performance Notes
+
+- Functions that change only their own variables (numbers, text, lists, maps, calls to similar functions) are translated once and run several times faster. Put hot loops in such a function instead of the top level: a function that assigns to a global variable, prints or reads a space runs on the ordinary path.
+- `map` and `filter` over lists are translated together with the function around them. A function that uses `try` or `sort` with an arrow runs on the ordinary path.
 - `sum avg min max count any all` over a region keep only running totals, so 100M points need a few tens of megabytes.
 - Changing a global variable recomputes only the cells of rules that read it, directly or through other rules.

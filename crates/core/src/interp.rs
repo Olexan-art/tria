@@ -1,4 +1,4 @@
-//! Виконавець TRIA v0.11.
+//! Виконавець TRIA v0.12.
 use crate::codec::enc;
 use crate::fast::{self, Region};
 use crate::json;
@@ -91,6 +91,7 @@ pub struct Interp {
     plugin_dims: HashMap<(String, String), Value>,
     /// Ще не обчислені `let` верхнього рівня: рахуються тоді, коли знадобляться.
     pending: HashMap<String, Expr>,
+    preparing: bool,
     forced: HashSet<String>,
     handlers: Vec<(String, Value, Block)>,
     firing: bool,
@@ -104,6 +105,8 @@ pub struct Interp {
     /// Some: це помічник, що рахує частину стрілки. Йому заборонено будь-які зміни назовні,
     /// а прапорець каже зупинитися, бо інший помічник уже натрапив на таку зміну чи помилку.
     abort: Option<Arc<AtomicBool>>,
+    /// Більше 0: правило рахується пакетом, і помилка може зникнути під час поточкового рахунку.
+    batching: usize,
     /// Скільки разів стрілка розійшлася по ядрах.
     pub spreads: usize,
     /// Якщо Some, print пише сюди (для тестів).
@@ -153,6 +156,7 @@ impl Interp {
             synced: HashSet::new(),
             plugin_dims: HashMap::new(),
             pending: HashMap::new(),
+            preparing: false,
             forced: HashSet::new(),
             handlers: vec![],
             firing: false,
@@ -162,6 +166,7 @@ impl Interp {
             slow: false,
             fast_runs: 0,
             abort: None,
+            batching: 0,
             spreads: 0,
             capture: None,
         }
@@ -237,24 +242,51 @@ impl Interp {
         self.frames.len() == 1 && self.frames[0].is_empty()
     }
 
+    /// Виконує `f`; помилка стає значенням, а стан виконавця повертається до початку спроби.
+    /// Помічник і пакетний рахунок помилок не ловлять: для них помилка означає «рахувати інакше».
+    fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<Result<T, String>> {
+        let (frames, scopes) = (self.frames.len(), self.frames.last().map_or(0, |f| f.len()));
+        let (here, stack, flows, depth) = (self.sp.here.len(), self.sp.stack.len(), self.flow_stack.len(), self.depth);
+        match f(self) {
+            Ok(v) => Ok(Ok(v)),
+            Err(e) if self.abort.is_some() || self.batching > 0 => Err(e),
+            Err(e) => {
+                self.frames.truncate(frames);
+                if let Some(f) = self.frames.last_mut() {
+                    f.truncate(scopes);
+                }
+                self.sp.here.truncate(here);
+                self.sp.stack.truncate(stack);
+                self.flow_stack.truncate(flows);
+                self.depth = depth;
+                // Номер рядка потрібен людині в терміналі, а програмі потрібна сама причина
+                let mut m = e.as_str();
+                while let Some((_, rest)) = m.strip_prefix("Рядок ").and_then(|r| r.split_once(": ")) {
+                    m = rest;
+                }
+                Ok(Err(m.to_string()))
+            }
+        }
+    }
+
     fn only_top(&self, what: &str) -> R<()> {
         if self.top() { Ok(()) } else { Err(format!("{} можна оголосити лише на верхньому рівні", what)) }
     }
 
-    fn set_global_with_meta(&mut self, n: String, v: Value) {
+    fn set_global_with_meta(&mut self, n: &str, v: Value) {
         let now = unix_ms();
-        self.sp.global_changed(&n);
+        self.sp.global_changed(n);
         let (globals, meta) = (Arc::make_mut(&mut self.globals), Arc::make_mut(&mut self.meta));
-        if let Some(slot) = globals.get_mut(&n) {
+        if let Some(slot) = globals.get_mut(n) {
             let old = std::mem::replace(slot, v.clone());
-            if let Some(m) = meta.get_mut(&n) {
+            if let Some(m) = meta.get_mut(n) {
                 m.record_write(old, v, now);
                 return;
             }
         } else {
-            globals.insert(n.clone(), v.clone());
+            globals.insert(n.to_string(), v.clone());
         }
-        meta.insert(n, VarMeta::new(v, now));
+        meta.insert(n.to_string(), VarMeta::new(v, now));
     }
 
     fn exec_inner(&mut self, s: &Stmt) -> R<Ctl> {
@@ -274,7 +306,7 @@ impl Interp {
                     if self.synced.contains(&**n) || self.flows.contains_key(&**n) {
                         return Err(format!("'{}' уже оголошено", n));
                     }
-                    self.set_global_with_meta(n.to_string(), v);
+                    self.set_global_with_meta(n, v);
                     self.fire()?;
                 } else {
                     let cur = self.frames.last_mut().unwrap().last_mut().unwrap();
@@ -323,7 +355,7 @@ impl Interp {
                 let v = self.eval(e)?;
                 self.sync_plugin()?.declare(n, &v, ch)?;
                 self.synced.insert(n.clone());
-                self.set_global_with_meta(n.clone(), v);
+                self.set_global_with_meta(n, v);
             }
             Kind::Channel(n, kind, args) => {
                 self.only_top("channel")?;
@@ -361,6 +393,13 @@ impl Interp {
                     return self.block(b, LocalScope::new());
                 }
             }
+            Kind::Try(a, n, b) => match self.attempt(|w| w.block(a, LocalScope::new()))? {
+                Ok(c) => return Ok(c),
+                Err(m) => {
+                    let scope = n.iter().map(|n| (n.clone(), Value::Str(m.clone()))).collect();
+                    return self.block(b, scope);
+                }
+            },
             Kind::While(c, b) => {
                 self.frames.last_mut().unwrap().push(LocalScope::new());
                 let res = loop {
@@ -501,10 +540,10 @@ impl Interp {
         if !self.globals.contains_key(n) {
             return Err(format!("'{}' не оголошено, спершу let {} = ...", n, n));
         }
-        if self.synced.contains(n) {
+        if !self.synced.is_empty() && self.synced.contains(n) {
             self.sync_plugin()?.write(n, &v)?;
         }
-        self.set_global_with_meta(n.to_string(), v);
+        self.set_global_with_meta(n, v);
         self.fire()
     }
 
@@ -559,7 +598,15 @@ impl Interp {
         self.sp.here.pop();
         self.frames.pop();
         self.flow_stack.pop();
-        self.set_global_with_meta(n.to_string(), r?);
+        let v = match r {
+            Ok(v) => v,
+            Err(m) => {
+                // try міг перехопити помилку: змінна має лишитися оголошеною
+                self.pending.insert(n.to_string(), e);
+                return Err(m);
+            }
+        };
+        self.set_global_with_meta(n, v);
         self.forced.insert(n.to_string());
         Ok(())
     }
@@ -607,7 +654,7 @@ impl Interp {
         loop {
             if let Some(p) = &mut self.plugin {
                 for (n, v) in p.poll()? {
-                    self.set_global_with_meta(n, v);
+                    self.set_global_with_meta(&n, v);
                     self.fire()?;
                 }
             }
@@ -858,6 +905,16 @@ impl Interp {
                 let (l, i) = (self.eval(l)?, self.eval(i)?);
                 index(&l, &i)?
             }
+            Expr::Try(a, n, b) => match self.attempt(|w| w.eval(a))? {
+                Ok(v) => v,
+                Err(m) => {
+                    let scope = n.iter().map(|n| (n.clone(), Value::Str(m.clone()))).collect();
+                    self.frames.last_mut().unwrap().push(scope);
+                    let r = self.eval(b);
+                    self.frames.last_mut().unwrap().pop();
+                    r?
+                }
+            },
             Expr::Each(op, src, var, body) => {
                 let src = self.eval(src)?;
                 self.frames.last_mut().unwrap().push(vec![(var.clone(), Value::Nil)]);
@@ -903,22 +960,23 @@ impl Interp {
         self.eval(body)
     }
 
+    pub(crate) fn may_spread(&self) -> bool {
+        self.abort.is_none() && self.sp.stack.is_empty() && !self.sp.worker && !self.slow
+    }
+
     /// Стрілка для всіх `n` входів; результати завжди в порядку входів.
     /// Довга робота сама розходиться по ядрах, якщо стрілка нічого не змінює назовні.
     fn arrows(&mut self, body: &Expr, n: usize, item: &(dyn Fn(usize) -> Value + Sync)) -> R<Vec<Value>> {
         let mut out = Vec::with_capacity(n);
         let start = Instant::now();
-        let mut may = self.abort.is_none() && self.sp.stack.is_empty() && !self.sp.worker && !self.slow;
+        let mut may = self.may_spread();
         while out.len() < n {
             let i = out.len();
-            if may && i > 0 && n - i > 1 && (i < 16 || i % 16 == 0) {
-                let t = start.elapsed();
-                if t > SPREAD_AFTER && t.mul_f64((n - i) as f64 / i as f64) > SPREAD_AFTER {
-                    may = false;
-                    if let Some(rest) = self.spread(body, i, n, item) {
-                        out.extend(rest);
-                        break;
-                    }
+            if may && i > 0 && (i < 16 || i % 16 == 0) && worth_spreading(start.elapsed(), i, n) {
+                may = false;
+                if let Some(rest) = self.spread(body, i, n, item) {
+                    out.extend(rest);
+                    break;
                 }
             }
             out.push(self.arrow(body, item(i))?);
@@ -992,6 +1050,12 @@ impl Interp {
                     }
                 }
                 Ok(Value::list(out))
+            }
+            ("sort", Value::List(l)) => {
+                let by = self.arrows(body, l.len(), &|i| l[i].clone())?;
+                let mut all: Vec<(Value, Value)> = by.into_iter().zip(l.iter().cloned()).collect();
+                sort_by_key(&mut all)?;
+                Ok(Value::list(all.into_iter().map(|x| x.1).collect()))
             }
             // Кожен стан обробляється цілим, тому зв'язок між його частинами не губиться
             ("map", Value::Maybe(l)) => {
@@ -1202,19 +1266,11 @@ impl Interp {
                 }
             }
             ("sort", [Value::List(l)]) => {
-                let text = l.iter().all(|v| matches!(v, Value::Str(_)));
-                let nums = l.iter().all(|v| matches!(v, Value::Int(_)) || matches!(v, Value::Float(f) if !f.is_nan()));
-                if !text && !nums {
-                    return Err("sort(): усі елементи мають бути або числами, або текстом".into());
-                }
-                let mut l = l.to_vec();
-                l.sort_by(|a, b| match (a, b) {
-                    (Value::Str(a), Value::Str(b)) => a.cmp(b),
-                    (Value::Int(a), Value::Int(b)) => a.cmp(b),
-                    _ => a.num().unwrap_or(0.0).total_cmp(&b.num().unwrap_or(0.0)),
-                });
-                Value::list(l)
+                let mut all: Vec<(Value, ())> = l.iter().map(|v| (v.clone(), ())).collect();
+                sort_by_key(&mut all)?;
+                Value::list(all.into_iter().map(|x| x.0).collect())
             }
+            ("fail", [v]) => return Err(v.to_string()),
             ("pi", []) => Value::Float(std::f64::consts::PI),
             ("sqrt", [v]) => match v.num()? {
                 x if x >= 0.0 => Value::Float(x.sqrt()),
@@ -1325,12 +1381,17 @@ impl Interp {
                 | "any" | "all" | "join" | "point" | "computed" | "pi" | "sqrt" | "sin" | "cos" | "abs" | "floor"
                 | "round" | "div" | "bit" | "qubits" | "amps" | "outcomes" | "measure" | "observe" | "entanglement"
                 | "keys" | "values" | "has" | "get" | "remove" | "to_json" | "from_json" | "split" | "trim" | "upper"
-                | "lower" | "replace" | "contains" | "num" | "slice" | "sort",
+                | "lower" | "replace" | "contains" | "num" | "slice" | "sort" | "fail",
                 _,
             ) => return Err(format!("{}(): не ті аргументи", n)),
             _ => return Err(format!("функції '{}' немає", n)),
         })
     }
+}
+
+/// Чи варто ділити решту роботи: `done` із `n` входів уже забрали `spent`.
+pub(crate) fn worth_spreading(spent: Duration, done: usize, n: usize) -> bool {
+    n - done > 1 && spent > SPREAD_AFTER && spent.mul_f64((n - done) as f64 / done as f64) > SPREAD_AFTER
 }
 
 /// Незмінне під час паралельної роботи: помічники читають ті самі таблиці, нічого не копіюючи.
@@ -1367,6 +1428,24 @@ impl Shared {
         w.frames = vec![self.frame.clone()];
         w
     }
+}
+
+/// Стійке сортування за зростанням ключів: усі числа або весь текст.
+fn sort_by_key<T>(l: &mut [(Value, T)]) -> R<()> {
+    use std::cmp::Ordering::Equal;
+    let text = l.iter().all(|v| matches!(v.0, Value::Str(_)));
+    let ints = l.iter().all(|v| matches!(v.0, Value::Int(_)));
+    let nums = l.iter().all(|v| matches!(v.0, Value::Int(_)) || matches!(v.0, Value::Float(f) if !f.is_nan()));
+    if !text && !nums {
+        return Err("sort(): усі ключі мають бути або числами, або текстом".into());
+    }
+    l.sort_by(|(a, _), (b, _)| match (a, b) {
+        (Value::Str(a), Value::Str(b)) => a.cmp(b),
+        (Value::Int(a), Value::Int(b)) if ints => a.cmp(b),
+        // Серед дійсних усі порівнюються однаково, інакше порядок міг би суперечити сам собі
+        _ => a.num().unwrap_or(0.0).partial_cmp(&b.num().unwrap_or(0.0)).unwrap_or(Equal),
+    });
+    Ok(())
 }
 
 fn keys(m: &crate::value::Fields) -> Value {
@@ -1787,7 +1866,9 @@ impl Interp {
             self.depth += 1;
             let (space, rule) = self.sp.cells[id].clone();
             self.sp.active.extend(pts.iter().map(|p| (id, p.clone())));
+            self.batching += 1;
             let r = self.batch(&rule, id, &space, &pts);
+            self.batching -= 1;
             self.depth -= 1;
             for p in &pts {
                 self.sp.active.remove(&(id, p.clone()));
@@ -2034,7 +2115,8 @@ impl Spec {
 /// Усе, від чого залежить правило (разом із функціями та потоками).
 #[derive(Default)]
 struct Needs {
-    vars: HashSet<String>,
+    /// У порядку, в якому їх видно з правила: від нього залежить порядок обчислення.
+    vars: Vec<String>,
     dims: HashSet<(String, String)>,
     /// Правило дивиться на інші точки, тож області краще ділити крупно.
     moves: bool,
@@ -2043,7 +2125,7 @@ struct Needs {
 impl Interp {
     fn needs(&self, id: usize) -> Needs {
         let (mut out, mut ids, mut names) = (Needs::default(), vec![id], Vec::<String>::new());
-        let mut seen = HashSet::from([id]);
+        let (mut seen, mut known) = (HashSet::from([id]), HashSet::new());
         loop {
             let mut found: Vec<(Option<String>, String)> = Vec::new();
             let mut visit = |e: &Expr| match e {
@@ -2096,7 +2178,8 @@ impl Interp {
                         }
                     }
                     None => {
-                        if out.vars.insert(n.clone()) {
+                        if known.insert(n.clone()) {
+                            out.vars.push(n.clone());
                             names.push(n);
                         }
                     }
@@ -2105,14 +2188,22 @@ impl Interp {
         }
     }
 
-    /// Перед входом у простір обчислює потрібні йому `let`.
+    /// Перед входом у простір обчислює `let`, які йому можуть знадобитися.
+    /// Помилка тут ще нічого не означає: правило могло й не дійти до цієї змінної.
+    /// Якщо дійде, звичайне читання повторить помилку на своєму місці.
     fn prepare(&mut self, id: usize) -> R<()> {
-        if !self.pending.is_empty() {
-            for n in self.needs(id).vars {
-                self.force(&n)?;
-            }
+        if self.pending.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let outer = std::mem::replace(&mut self.preparing, true);
+        let vars = self.needs(id).vars;
+        let r = vars.iter().try_for_each(|n| match self.attempt(|w| w.force(n))? {
+            // Вкладена підготовка зупиняється одразу, щоб ланцюг помилок не рахувався знову й знову
+            Err(e) if outer => Err(e),
+            _ => Ok(()),
+        });
+        self.preparing = outer;
+        r
     }
 
     fn plugin_snapshot(&self) -> HashMap<(String, String), Value> {
