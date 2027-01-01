@@ -150,6 +150,17 @@ impl Crypto3DContext {
 
     /// Перевіряє всі 3 виміри + мілісекундний слот + HMAC-AAD і розшифровує пакет.
     pub fn open_packet(&self, packet: &[u8], now_ms: u64) -> Result<(u64, Vec<u8>), &'static str> {
+        let (_, written_ms, plain) = self.open_packet_with_id(packet, now_ms)?;
+        Ok((written_ms, plain))
+    }
+
+    /// Те саме, але також повертає унікальний `([u8; 8], u64, u64, u64)` = `(sender_id, slot_id, written_ms, nonce)`
+    /// для дедуплікації повторних UDP-пакетів у межах дозволеного вікна.
+    pub fn open_packet_with_id(
+        &self,
+        packet: &[u8],
+        now_ms: u64,
+    ) -> Result<(([u8; 8], u64, u64, u64), u64, Vec<u8>), &'static str> {
         if packet.len() < 88 + 32 || &packet[0..4] != b"TR3D" {
             return Err("INVALID_PACKET: некоректний заголовок TR3D");
         }
@@ -171,12 +182,10 @@ impl Crypto3DContext {
             return Err("LEN_REJECT: довжина пакета не збігається із заголовком");
         }
 
-        // Перевірка 3-го виміру (мілісекундний слот)
         let current_slot = self.slot_for(now_ms);
         if slot_id.abs_diff(current_slot) > self.max_drift_slots {
             return Err("DIM_Z_REJECT: мілісекундний часовий слот прострочений");
         }
-        // Додаткова перевірка узгодженості written_ms і slot_id
         if self.slot_for(written_ms) != slot_id {
             return Err("DIM_Z_REJECT: підміна written_ms відносно slot_id");
         }
@@ -197,6 +206,6 @@ impl Crypto3DContext {
 
         let plain = xor_keystream(&key, nonce, ciphertext);
         wipe_bytes(&mut key);
-        Ok((written_ms, plain))
+        Ok(((sender_id, slot_id, written_ms, nonce), written_ms, plain))
     }
 }

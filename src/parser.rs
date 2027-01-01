@@ -105,6 +105,8 @@ pub fn parse_graph(source: &str) -> Result<TriaGraph, String> {
     }
 
     // Статична перевірка графу: усі ребра мають посилатися на оголошені вузли
+    let mut in_deg: BTreeMap<String, usize> = nodes.keys().map(|k| (k.clone(), 0)).collect();
+    let mut adj: BTreeMap<String, Vec<String>> = nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
     for e in &edges {
         if !nodes.contains_key(&e.from) {
             return Err(format!("Ребро посилається на невідомий вузол '{}'", e.from));
@@ -112,6 +114,29 @@ pub fn parse_graph(source: &str) -> Result<TriaGraph, String> {
         if !nodes.contains_key(&e.to) {
             return Err(format!("Ребро посилається на невідомий вузол '{}'", e.to));
         }
+        *in_deg.get_mut(&e.to).unwrap() += 1;
+        adj.get_mut(&e.from).unwrap().push(e.to.clone());
+    }
+
+    // Алгоритм Кана: перевірка на відсутність циклів (гарантія DAG)
+    let mut queue: std::collections::VecDeque<String> = in_deg
+        .iter()
+        .filter(|(_, &d)| d == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited += 1;
+        for v in &adj[&u] {
+            let deg = in_deg.get_mut(v).unwrap();
+            *deg -= 1;
+            if *deg == 0 {
+                queue.push_back(v.clone());
+            }
+        }
+    }
+    if visited != nodes.len() {
+        return Err("CYCLE_DETECTED: граф містить цикл — виконання заборонено".into());
     }
 
     Ok(TriaGraph {

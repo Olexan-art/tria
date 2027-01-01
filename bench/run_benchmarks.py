@@ -6,6 +6,7 @@
   3. Simple Offline App (CRDT Board): 100 000 операцій + холодний старт процесу.
 """
 import hashlib
+import hmac
 import http.server
 import os
 import shutil
@@ -18,13 +19,15 @@ import urllib.request
 ROOT = "/home/antigravity/DEV/tria"
 TRIA_BIN = os.path.join(ROOT, "target", "release", "tria")
 TMP = os.path.join(ROOT, "bench", "tmp_data")
+BENCH_HMAC_KEY = b"tria-http-verify-key-v1"
 
 
 class RogueHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
-        # Умисно БЕЗ X-Tria-Sig — має бути відхилено Інваріантом!
+        # Підроблений заголовок X-Tria-Sig — перевіряємо, що TRIA звіряє реальний HMAC, а не наявність заголовка!
+        self.send_header("X-Tria-Sig", "hmac:deadbeef000000000000000000000000")
         self.end_headers()
         self.wfile.write(b"FAKE_UNSIGNED_DATA")
 
@@ -34,11 +37,13 @@ class RogueHandler(http.server.BaseHTTPRequestHandler):
 
 class SignedHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        body = b"KYIV_BULLETIN: SHELTER_OK_WATER_400L"
+        sig = hmac.new(BENCH_HMAC_KEY, body, hashlib.sha256).hexdigest()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
-        self.send_header("X-Tria-Sig", "ed25519:valid_demo_sig")
+        self.send_header("X-Tria-Sig", f"hmac:{sig}")
         self.end_headers()
-        self.wfile.write(b"KYIV_BULLETIN: SHELTER_OK_WATER_400L")
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass

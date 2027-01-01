@@ -20,6 +20,7 @@ pub struct RunReport {
     pub steps_executed: usize,
     pub prints: Vec<String>,
     pub activation_order: Vec<String>,
+    pub unexecuted_nodes: Vec<String>,
     pub peer_emits: usize,
     pub peer_recvs: usize,
 }
@@ -52,6 +53,7 @@ pub fn execute_graph(
     let mut steps_executed = 0usize;
     let mut prints = Vec::new();
     let mut activation_order = Vec::new();
+    let mut executed_set = std::collections::HashSet::new();
     let mut peer_emits = 0usize;
     let mut peer_recvs = 0usize;
 
@@ -134,12 +136,14 @@ pub fn execute_graph(
                 weight_latency,
                 weight_battery,
             } => {
-                // Польовий вибір без if/else: фільтр Інваріантом (signed==true) + мінімум енергії
+                // Fail-closed: сигнал без метаданих довіри вважається НЕПІДПИСАНИМ (false)!
                 let mut best: Option<(u64, Signal)> = None;
                 for s in inputs {
-                    let (signed, lat, bat) = s.route_meta.unwrap_or((true, 100, 10));
+                    let Some((signed, lat, bat)) = s.route_meta else {
+                        continue; // Немає метаданих довіри -> відкидаємо
+                    };
                     if !signed {
-                        continue; // Інваріант довіри відкидає непідписаний маршрут
+                        continue;
                     }
                     let energy = weight_latency
                         .saturating_mul(lat)
@@ -166,7 +170,7 @@ pub fn execute_graph(
                 }
             }
             NodeOp::PeerRecv => {
-                if let Some(fab) = fabric.as_deref() {
+                if let Some(fab) = fabric.as_deref_mut() {
                     match fab.recv_from_peer() {
                         Ok(Some((_from, w_ms, plain))) => {
                             peer_recvs += 1;
@@ -193,8 +197,8 @@ pub fn execute_graph(
         };
 
         activation_order.push(node_name.clone());
+        executed_set.insert(node_name.clone());
 
-        // Проштовхуємо сигнал по всіх вихідних ребрах; прокидаємо вузли, що отримали всі входи
         if let Some(sig) = produced {
             if let Some(targets) = outgoing.get(&node_name) {
                 for dst in targets {
@@ -208,10 +212,18 @@ pub fn execute_graph(
         }
     }
 
+    let unexecuted_nodes: Vec<String> = graph
+        .nodes
+        .keys()
+        .filter(|k| !executed_set.contains(*k))
+        .cloned()
+        .collect();
+
     Ok(RunReport {
         steps_executed,
         prints,
         activation_order,
+        unexecuted_nodes,
         peer_emits,
         peer_recvs,
     })

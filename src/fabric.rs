@@ -1,10 +1,13 @@
 //! Вбудований Peer Fabric (автоматичний зв'язок між пристроями по реальних UDP-сокетах
-//! поверх 3D-криптографічного конверта `TR3D`).
+//! поверх 3D-криптографічного конверта `TR3D` + обмежений replay/dedup кеш).
 
+use std::collections::{HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::crypto3d::Crypto3DContext;
+
+pub type PacketReplayId = ([u8; 8], u64, u64, u64);
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -19,6 +22,9 @@ pub struct PeerFabric {
     pub peers: Vec<SocketAddr>,
     pub crypto: Crypto3DContext,
     nonce_seq: u64,
+    seen_set: HashSet<PacketReplayId>,
+    seen_order: VecDeque<PacketReplayId>,
+    max_seen: usize,
 }
 
 impl PeerFabric {
@@ -34,6 +40,9 @@ impl PeerFabric {
             peers,
             crypto,
             nonce_seq: 1,
+            seen_set: HashSet::new(),
+            seen_order: VecDeque::new(),
+            max_seen: 1024,
         })
     }
 
@@ -53,12 +62,23 @@ impl PeerFabric {
         Ok(sent)
     }
 
-    /// Приймає 3D-криптопакет від сусіда, перевіряє всі 3 виміри + мілісекундний слот + HMAC.
-    pub fn recv_from_peer(&self) -> Result<Option<(SocketAddr, u64, Vec<u8>)>, &'static str> {
+    /// Приймає 3D-криптопакет від сусіда, перевіряє 3 виміри + слот + HMAC + АНТИ-ДУБЛІКАТ.
+    pub fn recv_from_peer(&mut self) -> Result<Option<(SocketAddr, u64, Vec<u8>)>, &'static str> {
         let mut buf = [0u8; 4096];
         match self.socket.recv_from(&mut buf) {
             Ok((n, from)) => {
-                let (written_ms, plain) = self.crypto.open_packet(&buf[..n], now_ms())?;
+                let (replay_id, written_ms, plain) =
+                    self.crypto.open_packet_with_id(&buf[..n], now_ms())?;
+                if self.seen_set.contains(&replay_id) {
+                    return Err("REPLAY_DUPLICATE: повторний пакет у межах часового слота");
+                }
+                if self.seen_order.len() >= self.max_seen {
+                    if let Some(oldest) = self.seen_order.pop_front() {
+                        self.seen_set.remove(&oldest);
+                    }
+                }
+                self.seen_set.insert(replay_id);
+                self.seen_order.push_back(replay_id);
                 Ok(Some((from, written_ms, plain)))
             }
             Err(_) => Ok(None),

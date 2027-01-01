@@ -1,6 +1,7 @@
 pub mod crypto3d;
 pub mod engine;
 pub mod fabric;
+pub mod fast_math;
 pub mod ir;
 pub mod lang;
 pub mod parser;
@@ -79,5 +80,90 @@ mod tests {
         assert_eq!(rep_b.peer_recvs, 1);
         assert_eq!(rep_b.prints.len(), 1);
         assert!(rep_b.prints[0].contains("Хрещатику 24"));
+    }
+
+    #[test]
+    fn test_cycle_rejected_at_parse_time() {
+        let cyclic = r#"
+space "bad.cycle" {
+  node A : add()
+  node B : add()
+  A -> B
+  B -> A
+}
+"#;
+        let err = parse_graph(cyclic).unwrap_err();
+        assert!(err.contains("CYCLE_DETECTED"));
+    }
+
+    #[test]
+    fn test_gate_drop_reports_unexecuted_nodes_and_select_is_fail_closed() {
+        let blocked = r#"
+space "partial.test" {
+  node Empty  : const("")
+  node Gate   : gate(non_empty=true, max_age_ms=5000)
+  node Target : print()
+  Empty -> Gate -> Target
+}
+"#;
+        let g = parse_graph(blocked).unwrap();
+        let rep = execute_graph(&g, None).unwrap();
+        assert!(rep.unexecuted_nodes.contains(&"Target".to_string()));
+
+        // Сигнал без route_meta у select має бути відхилений (fail-closed)
+        let untrusted = r#"
+space "failclosed.test" {
+  node Plain : const("Непідписаний текст")
+  node Pick  : select(w_latency=10, w_battery=5)
+  node Out   : print()
+  Plain -> Pick -> Out
+}
+"#;
+        let g2 = parse_graph(untrusted).unwrap();
+        let rep2 = execute_graph(&g2, None).unwrap();
+        assert!(rep2.prints.is_empty());
+        assert!(rep2.unexecuted_nodes.contains(&"Out".to_string()));
+    }
+
+    #[test]
+    fn test_udp_replay_duplicate_rejected_within_slot() {
+        let c_b = Crypto3DContext::new("dup-pass", "ukraine.dup", "node-B", 2_000, 1);
+        let mut fab_b = PeerFabric::bind("127.0.0.1:0", vec![], c_b).unwrap();
+
+        let c_a = Crypto3DContext::new("dup-pass", "ukraine.dup", "node-A", 2_000, 1);
+        let fab_a = PeerFabric::bind("127.0.0.1:0", vec![fab_b.local_addr], c_a.clone()).unwrap();
+
+        let ts = super::fabric::now_ms();
+        let pkt = c_a.seal_packet("NetOut", ts, 777, b"OnceOnlyAction");
+
+        // Шлемо ТОЙ САМИЙ валідний пакет двічі у межах одного часового слота
+        fab_a.socket.send_to(&pkt, fab_b.local_addr).unwrap();
+        fab_a.socket.send_to(&pkt, fab_b.local_addr).unwrap();
+
+        // Перший раз приймається успішно
+        let first = fab_b.recv_from_peer().unwrap().unwrap();
+        assert_eq!(first.2, b"OnceOnlyAction");
+
+        // Другий раз той самий пакет відхиляється як REPLAY_DUPLICATE!
+        let second = fab_b.recv_from_peer().unwrap_err();
+        assert!(second.contains("REPLAY_DUPLICATE"));
+    }
+
+    #[test]
+    fn test_fast_math_hash_and_gf256() {
+        use super::fast_math::{dot_u64, fast_hash64, Gf256};
+
+        assert_eq!(fast_hash64(b"ukraine-tria-chunk-4096"), fast_hash64(b"ukraine-tria-chunk-4096"));
+        assert_ne!(fast_hash64(b"ukraine-tria-chunk-4096"), fast_hash64(b"ukraine-tria-chunk-4097"));
+        assert_eq!(dot_u64(&[10, 6, 8], &[35, 20, 0]), 470);
+
+        let gf = Gf256::new();
+        let src = [0x12u8, 0x34, 0x56, 0x78];
+        let mut buf = [0u8; 4];
+        gf.mul_add_slice(&mut buf, &src, 0x53);
+        assert_ne!(buf, [0u8; 4]);
+        // У GF(256) повторне XOR-додавання того самого терму повертає 0
+        gf.mul_add_slice(&mut buf, &src, 0x53);
+        assert_eq!(buf, [0u8; 4]);
     }
 }

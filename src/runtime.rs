@@ -10,8 +10,21 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::crypto3d::hmac_sha256;
+use crate::fast_math::fast_hash64;
 use crate::lang::TriaProgram;
-use crate::sha256::sha256;
+
+const BENCH_HMAC_KEY: &[u8] = b"tria-http-verify-key-v1";
+
+fn verify_http_hmac(sig_header: Option<&str>, body: &str) -> bool {
+    let Some(val) = sig_header else {
+        return false;
+    };
+    let expected_bytes = hmac_sha256(BENCH_HMAC_KEY, body.as_bytes());
+    let expected_hex: String = expected_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    let trimmed = val.trim().strip_prefix("hmac:").unwrap_or(val.trim());
+    trimmed.eq_ignore_ascii_case(&expected_hex)
+}
 
 /// Результат реального HTTP-запиту через TRIA Fetch (аналог reqwest).
 #[derive(Debug)]
@@ -24,7 +37,7 @@ pub struct FetchOutcome {
 }
 
 /// Реальний мінімальний HTTP/1.1 GET поверх `TcpStream` із жорстким таймаутом.
-fn raw_http_get(addr: &str, path: &str, timeout_ms: u64) -> Result<(u16, bool, String), String> {
+fn raw_http_get(addr: &str, path: &str, timeout_ms: u64) -> Result<(u16, Option<String>, String), String> {
     let sock: SocketAddr = addr
         .parse()
         .map_err(|_| format!("Некоректна адреса '{}'", addr))?;
@@ -59,14 +72,19 @@ fn raw_http_get(addr: &str, path: &str, timeout_ms: u64) -> Result<(u16, bool, S
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(0);
 
-    let has_sig = headers
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("x-tria-sig:"));
+    let sig_header = headers.lines().find_map(|l| {
+        let lower = l.to_ascii_lowercase();
+        if lower.starts_with("x-tria-sig:") {
+            l.split_once(':').map(|(_, v)| v.trim().to_string())
+        } else {
+            None
+        }
+    });
 
-    Ok((status_code, has_sig, body))
+    Ok((status_code, sig_header, body))
 }
 
-/// Виконання `mode fetch` (аналог reqwest із польовим вибором маршруту й кешем).
+/// Виконання `mode fetch` (аналог reqwest із польовим вибором маршруту, HMAC-перевіркою й кешем).
 pub fn run_fetch(prog: &TriaProgram, endpoints: &[String], cache_file: Option<&Path>) -> Result<FetchOutcome, String> {
     let started = Instant::now();
     let timeout_ms = prog.inv_u64("timeout_ms", 150);
@@ -81,9 +99,9 @@ pub fn run_fetch(prog: &TriaProgram, endpoints: &[String], cache_file: Option<&P
 
     for (i, ep) in endpoints.iter().enumerate() {
         match raw_http_get(ep, path, timeout_ms) {
-            Ok((200, has_sig, body)) => {
-                if require_sig && !has_sig {
-                    rejected.push(format!("{} -> INVARIANT_REJECT (немає X-Tria-Sig)", ep));
+            Ok((200, sig_hdr, body)) => {
+                if require_sig && !verify_http_hmac(sig_hdr.as_deref(), &body) {
+                    rejected.push(format!("{} -> INVARIANT_REJECT (невалідний HMAC X-Tria-Sig)", ep));
                     continue;
                 }
                 if let Some(cf) = cache_file {
@@ -200,8 +218,8 @@ pub fn run_sync(prog: &TriaProgram, src_dir: &Path, dst_dir: &Path) -> Result<Sy
                 &[]
             };
 
-            // Порівнюємо SHA-256 чанка: пересилаємо ТІЛЬКИ змінені чанки
-            if d_chunk.len() == s_chunk.len() && sha256(s_chunk) == sha256(d_chunk) {
+            // Порівнюємо 4-смуговим 64-бітним алгебраїчним хешем `fast_hash64`: пересилаємо ТІЛЬКИ змінені чанки
+            if d_chunk.len() == s_chunk.len() && fast_hash64(s_chunk) == fast_hash64(d_chunk) {
                 bytes_skipped += s_chunk.len();
             } else {
                 dst_bytes[start..end].copy_from_slice(s_chunk);
