@@ -1,5 +1,7 @@
 //! Значення мови TRIA.
+use crate::quantum::Reg;
 use std::fmt;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -13,6 +15,8 @@ pub enum Value {
     Quant(Vec<u8>),
     /// Кілька можливих станів із ймовірностями (сума = 1).
     Maybe(Vec<(Value, f64)>),
+    /// Квантовий регістр: комплексні амплітуди всіх станів.
+    Qubits(Arc<Reg>),
 }
 
 pub const MAX_STATES: usize = 4096;
@@ -28,6 +32,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Quant(_) => "quant",
             Value::Maybe(_) => "maybe",
+            Value::Qubits(_) => "qubits",
         }
     }
 
@@ -74,6 +79,7 @@ impl fmt::Display for Value {
             Value::Float(x) => write!(f, "{}", x),
             Value::Bool(b) => write!(f, "{}", b),
             Value::Str(s) => write!(f, "{}", s),
+            Value::Qubits(r) => write!(f, "{}", r),
             Value::Quant(b) => write!(f, "<quant {} байтів>", b.len()),
             Value::List(l) => {
                 write!(f, "[")?;

@@ -14,4 +14,5 @@
 | Виконання, `maybe`, `flow`, `burst` | `interp.rs` |
 | Простори | `space.rs`, `fast.rs` |
 | Квантування | `quant.rs` |
+| Квантові регістри | `quantum.rs` |
 | Синхронізація | `crates/sync` |

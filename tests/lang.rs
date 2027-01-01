@@ -296,7 +296,7 @@ fn fast_equals_slow() {
         "burst { x > 5: \"a\", y > 5: \"b\", true: \"c\" }", "burst { x > 5: x, z > 2: y }", "any(near(b)) and not b or x == y", "count(near(b))", "count(around(z, x))",
         "if b { z } else { w }", "if b { 1 } else { \"t\" }", "z + \"!\"", "if z > 2 { \"hi\" } else { \"lo\" } + \"?\"", "z == w", "z == \"q\"", "-z", "-w", "not z", "here", "max(z[x: 0..x])",
         "9223372036854775800 + x", "z * 4611686018427387904", "nil", "sum(near(n))", "[x, y]", "u + x", "?{1: 1, x: 1}", "min(w, 3)", "if x { 1 } else { 2 }", "x and true",
-        "r[x: x - 1]", "x % 7 - y % 5 * 2", "if t == 0 or x < 0 { 0 } else { r[t: t - 1] + 1 }", "sum(near(z[x: 5], y))", "l[1] + x", "text(x)", "other.v[x, y]", "-7 % 3 + (x - 50) % 7",
+        "r[x: x - 1]", "x % 7 - y % 5 * 2", "if t == 0 or x < 0 { 0 } else { r[t: t - 1] + 1 }", "sum(near(z[x: 5], y))", "l[1] + x", "text(x)", "other.v[x, y]", "[1, 2, 3] |> map(x => x * 2 + y) |> sum()", "x + y |> f(3)", "if [x, y] |> filter(v => v > z) |> len() > 1 { x } else { y }", "-7 % 3 + (x - 50) % 7",
     ];
     for (i, rule) in rules.iter().enumerate() {
         let out = both(&format!(
@@ -351,6 +351,136 @@ fn program_has_no_top_to_bottom_order() {
     assert_eq!(out("x = x + 1\nprint(x)\nlet x = 1"), "2");
     let e = run("let a = b\nlet b = a\nprint(a)").unwrap_err();
     assert!(e.contains("залежить сам від себе"), "{e}");
+}
+#[test]
+fn pipes_and_arrows() {
+    assert_eq!(out("print([3, 1, 2] |> map(x => x * 10) |> filter(x => x > 10) |> sum())"), "50");
+    assert_eq!(out("fn add(a, b) { return a + b }\nlet r = 1 + 1\n  |> add(3)\n  |> text\nprint(r + \"!\")"), "5!");
+    // Змінна стрілки не зачіпає однойменних глобальних, клітинок і зовнішніх стрілок
+    assert_eq!(out("let x = 7\nprint([1, 2] |> map(x => [x, 5] |> map(x => x + 1) |> sum()), x)"), "[8, 9] 7");
+    assert_eq!(out("space s[x] {\na = x * 2\nb = [1, 2] |> map(a => a + x) |> sum()\nc = [0, 1] |> map(d => a[x: x + d])\n}\nprint(s.b[10], s.c[3])"), "23 [6, 8]");
+    assert_eq!(out("print([[1, 2], [3, 4]] |> map(p => p[1]))"), "[2, 4]");
+    // Простір перераховує те, що прочитано всередині стрілки
+    assert_eq!(out("space s[x] {\na = 0\nb = [0, 1] |> map(d => a[x: x + d]) |> sum()\n}\nlet r = s.b[0]\ns.a[1] = 5\nprint(r, s.b[0])"), "0 5");
+    assert_eq!(out("print(sqrt(16), floor(2.7), round(2.5), abs(-3), div(7, 2), bit(5, 2), cos(0))"), "4 2 3 3 3 1 1");
+    for s in ["map([1], 2)", "[1] |> f(x => x)", "5 |> map(x => x)", "[1] |> filter(x => 1)", "[1] |> map(x => x@time)", "1 |> 2", "div(1, 0)",
+        "sqrt(-1)", "bit(1, 64)", "floor(1000000000000000000000.5)", "map([1], 2, x => x)", "[1] |> map(x => x, 2)"] {
+        let e = run(s).expect_err(s);
+        assert!(e.starts_with("Рядок "), "{s}: {e}");
+    }
+}
+#[test]
+fn arrows_keep_maybe_correlations() {
+    // m + m: два незалежні кидки; m |> map(...): той самий кидок двічі
+    assert_eq!(out("let m = ?{1: 1, 2: 1}\nprint(m + m)\nprint(m |> map(x => x + x))"), "?{2: 25.0%, 3: 50.0%, 4: 25.0%}|?{2: 50.0%, 4: 50.0%}");
+    assert_eq!(out("let d = ?{1: 1, 2: 1, 3: 1, 4: 1}\nprint(d |> filter(x => x > 2))"), "?{3: 50.0%, 4: 50.0%}");
+    assert_eq!(out("print(?{1: 1, 2: 1} |> map(x => ?{0: 1, x: 1}))"), "?{0: 50.0%, 1: 25.0%, 2: 25.0%}");
+    assert!(run("?{1: 1} |> filter(x => x > 5)").is_err());
+    // Стрілка всередині умови, що розгалужується на всі стани
+    assert_eq!(out("let m = ?{1: 1, 5: 1}\nprint(if ([1, 2, 3] |> filter(x => x > 2) |> len()) + m > 3 { m } else { 0 })"), "?{0: 50.0%, 5: 50.0%}");
+}
+/// Розподіл результатів програми, останній вираз якої повертає maybe.
+fn dist(s: &str) -> Vec<(i64, f64)> {
+    let mut i = Interp::new();
+    match i.run(&parse(s).unwrap()).unwrap() {
+        Some(Value::Maybe(l)) => l.into_iter().map(|(v, p)| (if let Value::Int(n) = v { n } else { panic!("{v}") }, p)).collect(),
+        v => panic!("{v:?}"),
+    }
+}
+fn close(a: &[(i64, f64)], b: &[(i64, f64)]) {
+    assert!(a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-9), "{a:?} != {b:?}");
+}
+#[test]
+fn quantum_interference_and_entanglement() {
+    // Амплітуди скорочуються: h двічі повертає 0. Звичайна монета, підкинута двічі, так не вміє
+    close(&dist("qubits(1) |> h(0) |> h(0) |> outcomes()"), &[(0, 1.0)]);
+    close(&dist("qubits(1) |> h(0) |> z(0) |> h(0) |> outcomes()"), &[(1, 1.0)]);
+    assert_eq!(out("let r = qubits(2) |> h(0) |> cnot(0, 1)\nprint(r, len(r), type(r), size(r))"), "0.707|00⟩ + 0.707|11⟩ 2 qubits 66");
+    assert_eq!(out("print(qubits(1, 1) |> h(0), qubits(1) |> y(0), qubits(3, 1))"), "0.707|0⟩ - 0.707|1⟩ 1.000i|1⟩ 1.000|001⟩");
+    close(&dist("qubits(3) |> h(0) |> cnot(0, 1) |> cnot(1, 2) |> outcomes()"), &[(0, 0.5), (7, 0.5)]);
+    close(&dist("qubits(3) |> h(0) |> cnot(0, 2) |> outcomes([2])"), &[(0, 0.5), (1, 0.5)]);
+    close(&dist("qubits(3, 4) |> outcomes([2, 0])"), &[(1, 1.0)]);
+    assert_eq!(out("let b = qubits(2) |> h(0) |> cnot(0, 1)\nprint(b |> outcomes() |> map(m => bit(m, 0) == bit(m, 1)) |> chance())"), "1");
+    let e = |s: &str| out(&format!("print(entanglement({s}, 0))")).parse::<f64>().unwrap();
+    assert!((e("qubits(2) |> h(0) |> cnot(0, 1)") - 1.0).abs() < 1e-9);
+    assert!(e("qubits(2) |> h(0) |> h(1) |> s(0)").abs() < 1e-9);
+}
+#[test]
+fn quantum_gate_identities() {
+    // Кожна пара схем має дати однакові амплітуди зі стану, де всі амплітуди різні
+    let start = "qubits(3) |> ry(0, 0.3) |> ry(1, 1.1) |> ry(2, 2.0) |> cnot(0, 1) |> rx(2, 0.7) |> cphase(1, 2, 0.4)";
+    for (a, b) in [
+        ("s(0) |> s(0)", "z(0)"), ("t(1) |> t(1)", "s(1)"), ("h(0) |> x(0) |> h(0)", "z(0)"), ("h(2) |> cnot(0, 2) |> h(2)", "cz(0, 2)"),
+        ("cnot(0, 2) |> cnot(2, 0) |> cnot(0, 2)", "swap(0, 2)"), ("cphase(0, 1, pi())", "cz(0, 1)"), ("phase(0, pi() / 2)", "s(0)"),
+        ("rx(1, 0.4) |> rx(1, 0.5)", "rx(1, 0.9)"), ("rz(1, 0.4) |> rz(1, -0.4)", "x(0) |> x(0)"), ("ry(1, 0.4) |> ry(1, 0.5)", "ry(1, 0.9)"),
+        ("toffoli(0, 1, 2)", "h(2) |> cphase(1, 2, pi() / 2) |> cnot(0, 1) |> cphase(1, 2, -pi() / 2) |> cnot(0, 1) |> cphase(0, 2, pi() / 2) |> h(2)"),
+        ("qft() |> iqft()", "x(0) |> x(0)"), ("iqft(1, 2) |> qft(1, 2)", "x(0) |> x(0)"), ("mark(k => bit(k, 0) == 1)", "z(0)"),
+        ("permute(k => if bit(k, 0) == 1 { if bit(k, 1) == 1 { k - 2 } else { k + 2 } } else { k })", "cnot(0, 1)"),
+        ("s(0) |> x(0) |> s(0) |> x(0) |> x(0)", "phase(0, pi() / 2) |> x(0) |> phase(0, pi() / 2)"), ("x(1) |> z(1)", "z(1) |> x(1) |> rz(1, 2 * pi())"),
+    ] {
+        let worst: f64 = out(&format!("let r = {start}\nlet a = r |> {a} |> amps()\nlet b = r |> {b} |> amps()\n\
+            print(range(0, 8) |> map(i => max([abs(a[i][0] - b[i][0]), abs(a[i][1] - b[i][1])])) |> max())")).parse().unwrap();
+        assert!(worst < 1e-12, "{a} != {b}: {worst}");
+    }
+    // QFT за означенням: амплітуда y дорівнює e^(2πi·x·y/8) / √8
+    let worst: f64 = out("let a = qubits(3, 3) |> qft() |> amps()\n\
+        print(range(0, 8) |> map(y => abs(a[y][0] - cos(2 * pi() * 3 * y / 8) / sqrt(8)) + abs(a[y][1] - sin(2 * pi() * 3 * y / 8) / sqrt(8))) |> max())").parse().unwrap();
+    assert!(worst < 1e-12, "{worst}");
+}
+#[test]
+fn quantum_measurement() {
+    // Заплутані кубіти завжди збігаються, а повторне вимірювання нічого не міняє
+    let s = "seed(7)\nlet ones = 0\nfor i in range(0, 2000) {\nlet a = qubits(2) |> h(0) |> cnot(0, 1) |> observe(0)\nlet b = observe(a[1], 1)\nlet c = observe(b[1], 0)\n\
+        if a[0] != b[0] or a[0] != c[0] { print(\"розбіжність\") }\nones = ones + a[0]\n}\nprint(ones)";
+    let n: i64 = out(s).parse().unwrap();
+    assert!((880..1120).contains(&n), "{n}");
+    let n: i64 = out("seed(3)\nlet r = qubits(2) |> ry(1, pi() / 3)\nprint(range(0, 4000) |> map(i => measure(r)) |> count(2))").parse().unwrap();
+    assert!((880..1120).contains(&n), "{n}"); // sin²(π/6) = 1/4
+    // Регістр є значенням: гейт не змінює того, що вже збережено
+    assert_eq!(out("let a = qubits(1)\nlet b = x(a, 0)\nprint(a, b)"), "1.000|0⟩ 1.000|1⟩");
+    assert_eq!(out("let r = qubits(13)\nfor i in range(0, 5) { r = x(r, 0) }\nprint(len(r@history), r@ver)"), "1 6");
+}
+#[test]
+fn quantum_algorithms() {
+    // Гровер: 1 стан із 256 за 12 кроків
+    let p = dist("fn step(r) {\nlet q = r |> mark(k => k * k % 256 == 1 and k > 1 and k < 128)\nfor i in range(0, 8) { q = h(q, i) }\nq = q |> mark(k => k > 0)\nfor i in range(0, 8) { q = h(q, i) }\nreturn q\n}\n\
+        let r = qubits(8)\nfor i in range(0, 8) { r = h(r, i) }\nfor i in range(0, 12) { r = step(r) }\noutcomes(r)");
+    let best = p.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    assert!(best.0 == 127 && best.1 > 0.99, "{best:?}");
+    // Шор: період 7^k mod 15 дорівнює 4, тож піки стоять на 0, 4, 8, 12
+    close(&dist("fn pow7(k) {\nlet v = 1\nfor i in range(0, k) { v = v * 7 % 15 }\nreturn v\n}\n\
+        let r = qubits(8, 16)\nfor i in range(0, 4) { r = h(r, i) }\n\
+        r |> permute(s => if div(s, 16) < 15 { s % 16 + 16 * (div(s, 16) * pow7(s % 16) % 15) } else { s }) |> iqft(0, 4) |> outcomes([0, 1, 2, 3])"),
+        &[(0, 0.25), (4, 0.25), (8, 0.25), (12, 0.25)]);
+}
+#[test]
+fn quantum_examples() {
+    let s = out(include_str!("../examples/13_entanglement.tria"));
+    assert!(s.contains("заплутаність: 1 біт") && s.contains("S = 2.828"), "{s}");
+    let s = out(include_str!("../examples/14_grover.tria"));
+    assert!(s.contains("кроків: 25 ") && s.contains("перевірка: 417960") && s.contains("імовірність: 99.9 %"), "{s}");
+    let s = out(include_str!("../examples/15_shor_period.tria"));
+    assert!(s.contains("?{0: 25.0%, 4: 25.0%, 8: 25.0%, 12: 25.0%}") && s.ends_with("період: 4 множники 15: 3 5"), "{s}");
+}
+#[test]
+fn quantum_errors_and_codec() {
+    for s in ["qubits(0)", "qubits(21)", "qubits(2, 4)", "h(1, 0)", "qubits(2) |> h(2)", "qubits(2) |> h(-1)", "qubits(2) |> cnot(1, 1)", "qubits(2) |> h()", "qubits(1) |> rx(0)",
+        "qubits(2) |> h(0.5)", "qubits(2) |> qft(1, 2)", "qubits(1) |> mark(k => 1)", "qubits(1) |> permute(k => 0)", "qubits(1) |> permute(k => k + 1)", "qubits(1) |> map(k => k)",
+        "qubits(2) |> outcomes([0, 0])", "qubits(2) |> outcomes([])", "qubits(1) + 1", "space s[x] {\na = measure(qubits(1))\n}\ns.a[0]",
+        "let r = qubits(13)\nfor i in range(0, 13) { r = h(r, i) }\noutcomes(r)"] {
+        let e = run(s).expect_err(s);
+        assert!(e.starts_with("Рядок "), "{s}: {e}");
+    }
+    // Функція користувача має перевагу над однойменним гейтом
+    assert_eq!(out("fn h(a) { return a + 1 }\nprint(h(1))"), "2");
+    let mut i = Interp::new();
+    let v = i.run(&parse("qubits(3) |> h(0) |> ry(1, 0.3) |> t(0)").unwrap()).unwrap().unwrap();
+    let mut b = vec![];
+    tria_core::codec::enc(&v, &mut b, 0).unwrap();
+    assert_eq!(tria_core::codec::dec(&mut &b[..], 0), Some(v));
+    for bad in [&b[..b.len() - 1], &[9, 255], &[9, 63, 0], &[9, 0, 0][..], &[&[9u8, 1][..], &[0; 32]].concat()] {
+        assert_eq!(tria_core::codec::dec(&mut &bad[..], 0), None);
+    }
 }
 #[test]
 fn language_works_without_sync_plugin() {

@@ -30,7 +30,15 @@ pub enum Expr {
     Cell(Option<String>, String, Vec<Ix>),
     /// Сусіди: near (по одній осі) або around (з діагоналями).
     Near { diag: bool, name: String, ixs: Vec<Ix>, axes: Vec<String> },
+    /// `map(джерело, x => вираз)`: операція, джерело, змінна стрілки, тіло.
+    Each(&'static str, Box<Expr>, String, Box<Expr>),
 }
+
+/// Аргументи виклику та необов'язкова стрілка (змінна, тіло).
+type Args = (Vec<Expr>, Option<(String, Expr)>);
+
+/// Функції, останнім аргументом яких є стрілка `x => вираз`.
+const ARROWS: &[&str] = &["map", "filter", "mark", "permute"];
 
 /// Один індекс: `5`, `0..9` або зсув по осі `час: час-1`.
 #[derive(Clone, Debug)]
@@ -76,7 +84,7 @@ const KEYWORDS: &[&str] = &[
     "space", "burst",
 ];
 const SYMS: &[&str] = &[
-    "==", "!=", "<=", ">=", "?{", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "{", "}", "[", "]", ",", ":", "@", "..", ".",
+    "==", "!=", "<=", ">=", "=>", "|>", "?{", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "{", "}", "[", "]", ",", ":", "@", "..", ".",
 ];
 
 fn lex(src: &str) -> Result<Vec<(Tok, usize)>, String> {
@@ -166,10 +174,13 @@ struct P {
     t: Vec<(Tok, usize)>,
     i: usize,
     depth: usize,
+    /// Відкриті стрілки: ім'я в тексті та внутрішнє ім'я, яке не може збігтися з жодним іншим.
+    arrows: Vec<(String, String)>,
+    arrow_count: usize,
 }
 
 pub fn parse(src: &str) -> Result<Block, String> {
-    let mut p = P { t: lex(src)?, i: 0, depth: 0 };
+    let mut p = P { t: lex(src)?, i: 0, depth: 0, arrows: vec![], arrow_count: 0 };
     let mut out = Vec::new();
     while p.peek() != &Tok::Eof {
         out.push(p.stmt()?);
@@ -400,9 +411,58 @@ impl P {
 
     fn expr(&mut self) -> Result<Expr, String> {
         self.enter()?;
-        let e = self.bin(0)?;
+        let mut e = self.bin(0)?;
+        // Конвеєр: `a |> f(b)` це `f(a, b)`. Може починати новий рядок
+        while self.eat("|>") {
+            let n = self.name()?;
+            let args = if self.is("(") && self.same_line() {
+                self.next();
+                self.call_args()?
+            } else {
+                (vec![], None)
+            };
+            e = self.call(n, Some(e), args)?;
+        }
         self.depth -= 1;
         Ok(e)
+    }
+
+    /// Аргументи виклику; останнім може бути стрілка `x => вираз`.
+    fn call_args(&mut self) -> Result<Args, String> {
+        let mut v = Vec::new();
+        while !self.eat(")") {
+            if matches!(self.t.get(self.i + 1), Some((Tok::Sym("=>"), _))) {
+                let n = self.name()?;
+                self.next();
+                self.arrow_count += 1;
+                let id = format!("{}#{}", n, self.arrow_count);
+                self.arrows.push((n, id.clone()));
+                let body = self.expr()?;
+                self.arrows.pop();
+                self.want(")")?;
+                return Ok((v, Some((id, body))));
+            }
+            v.push(self.expr()?);
+            if !self.is(")") {
+                self.want(",")?;
+            }
+        }
+        Ok((v, None))
+    }
+
+    fn call(&self, n: String, first: Option<Expr>, (args, arrow): Args) -> Result<Expr, String> {
+        let mut all: Vec<Expr> = first.into_iter().chain(args).collect();
+        let Some((var, body)) = arrow else { return Ok(Expr::Call(n, all)) };
+        let Some(op) = ARROWS.iter().find(|a| **a == n) else {
+            return self.err(&format!("стрілку => приймають лише {}", ARROWS.join(", ")));
+        };
+        match (all.pop(), all.is_empty()) {
+            (Some(src), true) => Ok(Expr::Each(op, Box::new(src), var, Box::new(body))),
+            _ => self.err(&format!("{}(значення, x => вираз)", n)),
+        }
+    }
+    fn arrow_var(&self, n: &str) -> Option<&String> {
+        self.arrows.iter().rev().find(|a| a.0 == n).map(|a| &a.1)
     }
 
     fn bin(&mut self, lvl: usize) -> Result<Expr, String> {
@@ -541,7 +601,8 @@ impl P {
                 self.want(")")?;
                 return Ok(Expr::Near { diag: n == "around", name, ixs, axes });
             }
-            return Ok(Expr::Call(n, self.list(")")?));
+            let args = self.call_args()?;
+            return self.call(n, None, args);
         }
         if self.is(".") && self.same_line() {
             self.next();
@@ -552,9 +613,12 @@ impl P {
             // Після @ дозволене й ключове слово: alert@via
             let Tok::Id(d) = self.peek().clone() else { return self.err("очікувалась назва виміру") };
             self.next();
+            if self.arrow_var(&n).is_some() {
+                return self.err("змінна стрілки не має вимірів");
+            }
             return Ok(Expr::Dim(n, d));
         }
-        Ok(Expr::Var(n))
+        Ok(Expr::Var(self.arrow_var(&n).cloned().unwrap_or(n)))
     }
 }
 
@@ -577,7 +641,7 @@ pub fn each_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             each_expr(b, f);
         }),
         Expr::Un(_, a) => each_expr(a, f),
-        Expr::Bin(_, a, b) | Expr::Index(a, b) => {
+        Expr::Bin(_, a, b) | Expr::Index(a, b) | Expr::Each(_, a, _, b) => {
             each_expr(a, f);
             each_expr(b, f);
         }
