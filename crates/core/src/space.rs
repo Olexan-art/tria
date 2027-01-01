@@ -89,7 +89,7 @@ impl std::hash::Hasher for Fast {
         self.write_u64(n as u64)
     }
 }
-type Build = std::hash::BuildHasherDefault<Fast>;
+pub type Build = std::hash::BuildHasherDefault<Fast>;
 pub type KeySet = HashSet<Key, Build>;
 type Memo = HashMap<Key, Value, Build>;
 

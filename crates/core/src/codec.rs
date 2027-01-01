@@ -58,7 +58,7 @@ pub fn enc(v: &Value, o: &mut Vec<u8>, depth: usize) -> Result<(), String> {
         Value::List(l) => {
             o.push(7);
             put(l.len() as u64, o);
-            for x in l {
+            for x in l.iter() {
                 enc(x, o, depth + 1)?;
             }
         }
@@ -112,7 +112,7 @@ pub fn dec(r: &mut &[u8], depth: usize) -> Option<Value> {
             for _ in 0..get(r)? {
                 l.push(dec(r, depth + 1)?);
             }
-            Value::List(l)
+            Value::list(l)
         }
         8 => {
             let mut l = Vec::new();

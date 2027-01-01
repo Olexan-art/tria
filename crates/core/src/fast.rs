@@ -389,8 +389,8 @@ impl Region {
 /// Незмінний знімок програми, спільний для всіх потоків.
 pub struct World<'a> {
     pub sp: &'a SpaceState,
-    pub globals: &'a HashMap<String, Value>,
-    pub fns: &'a HashMap<String, FnDef>,
+    pub globals: &'a HashMap<String, Value, crate::space::Build>,
+    pub fns: &'a HashMap<String, FnDef, crate::space::Build>,
     pub dims: &'a HashMap<(String, String), Value>,
 }
 struct Shared<'a> {
@@ -492,7 +492,7 @@ struct Engine<'a> {
 #[derive(Clone, Copy)]
 enum Env<'e> {
     Rule(&'e Space),
-    Fn(&'e [(String, C)]),
+    Fn(&'e [(crate::parser::Name, C)]),
 }
 
 impl Engine<'_> {
@@ -552,7 +552,7 @@ impl Engine<'_> {
             Expr::Var(name) => {
                 match env {
                     Env::Fn(ps) => {
-                        if let Some((_, c)) = ps.iter().rev().find(|(k, _)| k == name) {
+                        if let Some((_, c)) = ps.iter().rev().find(|(k, _)| **k == **name) {
                             return Some(c.clone());
                         }
                     }
@@ -643,13 +643,13 @@ impl Engine<'_> {
                         }
                     }
                     let all = (0..1usize << cols.len())
-                        .map(|m| Value::List(cols.iter().enumerate().filter(|(k, _)| m >> k & 1 == 1).map(|(_, (_, v))| v.at(0)).collect()));
+                        .map(|m| Value::list(cols.iter().enumerate().filter(|(k, _)| m >> k & 1 == 1).map(|(_, (_, v))| v.at(0)).collect()));
                     return Some(Arc::new(Col::D(ids, all.collect())));
                 }
                 let yes = Value::Bool(true);
                 Arc::new(Col::V(
                     (0..n)
-                        .map(|i| Value::List(cols.iter().filter(|(c, _)| c.at(i) == yes).map(|(_, v)| v.at(i)).collect()))
+                        .map(|i| Value::list(cols.iter().filter(|(c, _)| c.at(i) == yes).map(|(_, v)| v.at(i)).collect()))
                         .collect(),
                 ))
             }

@@ -31,7 +31,7 @@ pub enum Expr {
     /// Сусіди: near (по одній осі) або around (з діагоналями).
     Near { diag: bool, name: String, ixs: Vec<Ix>, axes: Vec<String> },
     /// `map(джерело, x => вираз)`: операція, джерело, змінна стрілки, тіло.
-    Each(&'static str, Box<Expr>, String, Box<Expr>),
+    Each(&'static str, Box<Expr>, Name, Box<Expr>),
 }
 
 /// Аргументи виклику та необов'язкова стрілка (змінна, тіло).
@@ -49,6 +49,8 @@ pub struct Ix {
 }
 
 pub type Block = Arc<Vec<Stmt>>;
+/// Ім'я локальної змінної: копіюється без виділення пам'яті.
+pub type Name = Arc<str>;
 
 #[derive(Clone, Debug)]
 pub struct Stmt {
@@ -58,18 +60,18 @@ pub struct Stmt {
 
 #[derive(Clone, Debug)]
 pub enum Kind {
-    Let(String, Expr),
+    Let(Name, Expr),
     Assign(String, Expr),
     AssignDim(String, String, Expr),
     Flow(String, Expr),
     Sync(String, Expr, Vec<String>),
     Channel(String, String, Vec<Expr>),
     Device(Expr),
-    Fn(String, Vec<String>, Block),
+    Fn(String, Vec<Name>, Block),
     On(String, Block),
     If(Expr, Block, Option<Block>),
     While(Expr, Block),
-    For(String, Expr, Block),
+    For(Name, Expr, Block),
     Return(Option<Expr>),
     Break,
     /// Назва, осі (ім'я, скільки їх), правила клітинок.
@@ -281,7 +283,7 @@ impl P {
                 let n = self.name()?;
                 self.want("=")?;
                 let e = self.expr()?;
-                if word == "let" { Kind::Let(n, e) } else { Kind::Flow(n, e) }
+                if word == "let" { Kind::Let(n.into(), e) } else { Kind::Flow(n, e) }
             }
             "sync" => {
                 let n = self.name()?;
@@ -307,7 +309,7 @@ impl P {
                 self.want("(")?;
                 let mut ps = Vec::new();
                 while !self.eat(")") {
-                    ps.push(self.name()?);
+                    ps.push(self.name()?.into());
                     if !self.is(")") {
                         self.want(",")?;
                     }
@@ -343,7 +345,7 @@ impl P {
                 let n = self.name()?;
                 self.want("in")?;
                 let e = self.expr()?;
-                Kind::For(n, e, self.block()?)
+                Kind::For(n.into(), e, self.block()?)
             }
             "return" => {
                 let none = !self.same_line() || self.is("}") || self.peek() == &Tok::Eof;
@@ -457,7 +459,7 @@ impl P {
             return self.err(&format!("стрілку => приймають лише {}", ARROWS.join(", ")));
         };
         match (all.pop(), all.is_empty()) {
-            (Some(src), true) => Ok(Expr::Each(op, Box::new(src), var, Box::new(body))),
+            (Some(src), true) => Ok(Expr::Each(op, Box::new(src), var.into(), Box::new(body))),
             _ => self.err(&format!("{}(значення, x => вираз)", n)),
         }
     }

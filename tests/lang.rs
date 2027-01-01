@@ -65,7 +65,7 @@ fn hmac_vector() {
 #[test]
 fn packet_roundtrip_and_tamper() {
     for v in [Value::Nil, Value::Int(i64::MIN), Value::Int(-1), Value::Float(1.5), Value::Str("Ї".into()),
-        Value::List(vec![Value::Bool(true), Value::Int(300)])] {
+        Value::list(vec![Value::Bool(true), Value::Int(300)])] {
         let p = pkt(v);
         let b = seal(&p, b"k").unwrap();
         assert_eq!(open(&b, b"k"), Some(p));
@@ -481,6 +481,110 @@ fn quantum_errors_and_codec() {
     for bad in [&b[..b.len() - 1], &[9, 255], &[9, 63, 0], &[9, 0, 0][..], &[&[9u8, 1][..], &[0; 32]].concat()] {
         assert_eq!(tria_core::codec::dec(&mut &bad[..], 0), None);
     }
+}
+#[test]
+fn shared_lists_keep_value_semantics() {
+    assert_eq!(out("let a = [1, 2]\nlet b = a\na = push(a, 3)\nprint(a, b, a@prev)"), "[1, 2, 3] [1, 2] [1, 2]");
+    assert_eq!(out("fn f() {\nlet a = [1]\nlet b = a\na = push(a, 2)\na = push(a, a)\na = push(a, b)\nreturn [a, b]\n}\nprint(f())"), "[[1, 2, [1, 2], [1]], [1]]");
+    assert_eq!(out("fn push(l, v) { return 7 }\nfn f() {\nlet a = [1]\na = push(a, 2)\nreturn a\n}\nprint(f())"), "7");
+    // Читання елемента в правилі простору так само створює залежність
+    assert_eq!(out("let l = [1, 2]\nspace s[x] {\na = l[x]\n}\nprint(s.a[1])\nl = [5, 6]\nprint(s.a[1])"), "2|6");
+    assert_eq!(out("let i = 1\nflow l = [i, i * 2]\nprint(l[1], [[1, 2], [3, 4]][1][0])\nprint(quant8([0, 255])[1])"), "2 3|255");
+    for s in ["[1][-1]", "let l = [1]\nl[1]", "let l = [1]\nl[\"a\"]", "let l = 5\nl[0]"] {
+        assert!(run(s).is_err(), "{s}");
+    }
+    // Мільйони рівнів вкладення переповнили б стек; тепер це звичайна помилка
+    for s in ["let l = [1]\nfor i in range(0, 2000) { l = [l] }", "fn f() {\nlet l = [1]\nfor i in range(0, 2000) { l = push([], l) }\n}\nf()",
+        "fn f() {\nlet l = [1]\nfor i in range(0, 2000) {\nlet k = []\nk = push(k, l)\nl = k\n}\n}\nf()",
+        "let l = [1]\nfor i in range(0, 2000) { l = [0] |> map(x => l) }"] {
+        assert!(run(s).unwrap_err().contains("вкладені глибше"), "{s}");
+    }
+}
+#[test]
+fn big_maybe_merges_like_small() {
+    assert_eq!(out("let m = range(0, 40) |> sum()\nprint(?{1: 1} |> map(x => x))"), "?{1: 100.0%}");
+    let many: Vec<(Value, f64)> = (0..4000).map(|i| (if i % 2 == 0 { Value::Int(i % 10) } else { Value::Str((i % 10).to_string()) }, 1.0)).collect();
+    let Value::Maybe(l) = Value::maybe(many).unwrap() else { panic!() };
+    assert!(l.len() == 10 && l.iter().all(|x| (x.1 - 0.1).abs() < 1e-9));
+    let zero: Vec<(Value, f64)> = (0..40).map(|i| (Value::Float(if i % 2 == 0 { 0.0 } else { -0.0 }), 1.0)).collect();
+    let Value::Maybe(l) = Value::maybe(zero).unwrap() else { panic!() };
+    assert_eq!(l.len(), 1);
+}
+/// Результат і кількість паралельних розходжень.
+fn spread(s: &str, slow: bool) -> (Result<Vec<String>, String>, usize) {
+    let s = s.to_string();
+    let run = move || {
+        let mut i = Interp::new();
+        i.slow = slow;
+        i.capture = Some(vec![]);
+        let r = i.run(&parse(&s).unwrap());
+        (r.map(|_| i.capture.unwrap()), i.spreads)
+    };
+    std::thread::Builder::new().stack_size(512 << 20).spawn(run).unwrap().join().unwrap()
+}
+#[test]
+fn arrows_spread_over_cores() {
+    let many = std::thread::available_parallelism().map_or(1, |n| n.get()) > 1;
+    let work = "let k = 3\nfn work(n) {\nlet a = 0\nfor i in range(0, 300) { a = (a * 31 + i * n + k) % 1009 }\nreturn a\n}\n";
+    for (s, pure) in [
+        ("print(range(0, 2000) |> map(x => work(x)))", true),
+        ("print(range(0, 2000) |> filter(x => work(x) % 2 == 0))", true),
+        ("fn go(p) {\nlet q = p\nreturn range(0, 2000) |> map(x => work(x + q))\n}\nprint(go(5))", true),
+        ("print(qubits(11) |> mark(x => work(x) > 500) |> h(3))", true),
+        ("print(qubits(11, 5) |> permute(x => (x + work(1)) % 2048))", true),
+        // Зміна назовні, випадковість, друк і простір: звичайний порядок, той самий результат
+        ("let n = 0\nfn step(x) {\nn = n + work(x)\nreturn n\n}\nprint(range(0, 2000) |> map(x => step(x)), n@ver)", false),
+        ("seed(1)\nprint(range(0, 2000) |> map(x => work(x) + collapse(?{0: 1, 1: 1})))", false),
+        ("range(0, 2000) |> map(x => if work(x) == 7 { print(x) } else { 0 })", false),
+        ("space s[x] {\na = x * 2\n}\nprint(range(0, 2000) |> map(x => work(x) + s.a[x]), computed())", false),
+        ("print(range(0, 2000) |> map(x => 1 / (1999 - x) + work(x)))", false),
+        // Без першої зміни решта чекала б вічно: помічники мають зупинитися
+        ("let go = false\nfn wait(x) {\nif x < 600 { return work(x) }\nif x == 600 { go = true }\nwhile not go { let z = 1 }\nreturn x\n}\nprint(range(0, 2000) |> map(x => wait(x)) |> sum())", false),
+    ] {
+        let s = format!("{work}{s}");
+        let (a, n) = spread(&s, false);
+        let (b, zero) = spread(&s, true);
+        assert!(a == b, "{s}");
+        assert_eq!((n > 0, zero), (pure && many, 0), "{s}");
+    }
+}
+#[test]
+fn threaded_gates_match_definition() {
+    // 2^17 станів уже ділиться між потоками; кубіти з обох країв проходять різними шляхами поділу
+    for q in [0, 1, 13, 15, 16] {
+        let c = (q + 5) % 17;
+        let s = format!("let r = qubits(17, 1) |> h({q}) |> h({c}) |> cphase({q}, {c}, 1) |> cnot({c}, {q}) |> cnot({c}, {q}) |> cphase({c}, {q}, -1) |> t({q}) |> phase({q}, -pi() / 4) |> h({q}) |> h({c})\nr |> outcomes()");
+        close(&dist(&s), &[(1, 1.0)]);
+    }
+}
+/// Запускає справжню команду `tria`.
+fn cli(name: &str, src: &str, args: &[&str]) -> (i32, String) {
+    let f = std::env::temp_dir().join(format!("tria_cli_{}_{}.tria", std::process::id(), name));
+    std::fs::write(&f, src).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_tria")).arg("run").args(args).arg(&f).output().unwrap();
+    let _ = std::fs::remove_file(&f);
+    (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned())
+}
+#[test]
+fn safe_mode_contains_hostile_programs() {
+    let (c, o) = cli("ok", "print(1 + 1)", &["--safe"]);
+    assert_eq!((c, o.trim()), (0, "2"));
+    let (c, o) = cli("loop", "print(\"до\")\nlet i = 0\nwhile true { i = i + 1 }", &["--time", "1"]);
+    assert!(c == 3 && o.contains("до") && o.contains("ліміт часу"), "{c} {o}");
+    for (n, s) in [("str", "let s = \"aaaaaaaa\"\nfor i in range(0, 60) { s = s + s }"), ("list", "let l = [1, 2]\nfor i in range(0, 60) { l = l + l }"),
+        ("range", "let l = []\nfor i in range(0, 100) { l = [l, range(0, 9000000)] }"), ("push", "fn f() {\nlet l = []\nwhile true { l = push(l, \"x\") }\n}\nf()")] {
+        let (c, o) = cli(n, s, &["--mem", "64"]);
+        assert!(c == 3 && o.contains("ліміт пам'яті"), "{n}: {c} {o}");
+    }
+    let target = std::env::temp_dir().join(format!("tria_escape_{}", std::process::id()));
+    let path = target.to_str().unwrap().replace('\\', "/");
+    for s in [format!("channel c = light(\"{path}\", \"x\")"), format!("channel c = sound(\"{path}\", \"x\")"), "channel c = udp(\"127.0.0.1:0\")".into()] {
+        let (c, o) = cli("net", &s, &["--safe"]);
+        assert!(c == 1 && o.contains("синхронізація вимкнена"), "{c} {o}");
+    }
+    assert!(!target.exists());
+    assert_eq!(cli("bad", "print(1)", &["--mem", "0"]).0, 1);
+    assert_eq!(cli("bad2", "print(1)", &["--saef"]).0, 1);
 }
 #[test]
 fn language_works_without_sync_plugin() {
