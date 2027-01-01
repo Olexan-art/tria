@@ -5,6 +5,7 @@ pub mod fast_math;
 pub mod ir;
 pub mod lang;
 pub mod parser;
+pub mod quant;
 pub mod runtime;
 pub mod sha256;
 
@@ -243,5 +244,79 @@ field S {
         assert_eq!(res.files_updated, 1);
         assert!(dst.join("empty.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_quantization_edge_cases_and_qpotentials() {
+        use super::quant::{QPotentials, QRouteProfile, QuantBlock4, QuantBlock8};
+
+        // 1. NaN / Inf відхиляються явно
+        assert!(QuantBlock8::encode(&[1.0, f32::NAN]).is_err());
+        assert!(QuantBlock4::encode(&[f32::INFINITY]).is_err());
+
+        // 2. Порожній вектор і константний вектор (min == max) без ділення на 0
+        assert!(QuantBlock8::encode(&[]).unwrap().decode().is_empty());
+        let c8 = QuantBlock8::encode(&[42.0, 42.0, 42.0]).unwrap();
+        assert_eq!(c8.decode(), vec![42.0, 42.0, 42.0]);
+
+        // 3. Екстремальний діапазон [-3e38, +3e38] не дає Inf/NaN
+        let ext = QuantBlock8::encode(&[-3.0e38, 0.0, 3.0e38]).unwrap();
+        let ext_dec = ext.decode();
+        assert!(ext_dec.iter().all(|v| v.is_finite()));
+
+        // 4. Q4 непарна довжина (7 елементів -> 4 байти, назад рівно 7 елементів!)
+        let vals = [10.0, 12.0, 15.0, 18.0, 20.0, 22.0, 25.0];
+        let q4 = QuantBlock4::encode(&vals).unwrap();
+        assert_eq!(q4.packed.len(), 4);
+        let wire = q4.to_bytes();
+        let restored = QuantBlock4::from_bytes(&wire).unwrap();
+        assert_eq!(restored.decode().len(), 7);
+
+        // 5. Битий / обрізаний пакет TQ8/TQ4 відхиляється до виділення пам'яті
+        let mut bad = wire.clone();
+        bad[12..16].copy_from_slice(&999_999u32.to_be_bytes());
+        assert!(QuantBlock4::from_bytes(&bad).is_err());
+
+        // 6. Квантовані Потенціали: насичення при u64::MAX без overflow і 3-байтовий профіль
+        let max_prof = QRouteProfile::from_raw(u64::MAX, u64::MAX, u64::MAX);
+        assert_eq!(max_prof.to_wire(), [255, 255, 255]);
+        let qpot = QPotentials::new(255, 255, 255);
+        assert_eq!(qpot.energy(max_prof), 3 * 255 * 255);
+    }
+
+    #[test]
+    fn test_tria_quant_graph_execution() {
+        use super::engine::sign_route_label;
+
+        let key = "demo-trust-key";
+        std::env::set_var("TRIA_TRUST_KEY", key);
+        let sig = sign_route_label(key.as_bytes(), "ukraine.quant", "Сусідський Wi-Fi Шлюз");
+        let src = format!(
+            r#"
+space "ukraine.quant" {{
+  node Telemetry : const("12.5, 18.0, 22.4, 19.8, 15.1, 11.9, 25.0")
+  node PackedQ4  : quant4()
+  node Digest    : hash()
+  node OutHash   : print()
+
+  node Rogue     : route("Фейковий вузол 1мс", sig="deadbeef", latency=1, battery=1)
+  node Gateway   : route("Сусідський Wi-Fi Шлюз", sig="{}", latency=45, battery=20)
+  node QPick     : qselect(w_latency=10, w_battery=6)
+  node OutRoute  : print()
+
+  Telemetry -> PackedQ4 -> Digest -> OutHash
+  Rogue -> QPick
+  Gateway -> QPick
+  QPick -> OutRoute
+}}
+"#,
+            sig
+        );
+        let g = parse_graph(&src).unwrap();
+        let rep = execute_graph(&g, None).unwrap();
+        assert!(rep.unexecuted_nodes.is_empty());
+        assert_eq!(rep.prints.len(), 2);
+        assert!(rep.prints.iter().any(|p| p.contains("sha256:")));
+        assert!(rep.prints.iter().any(|p| p.contains("q_energy=") && p.contains("wire3B=")));
     }
 }

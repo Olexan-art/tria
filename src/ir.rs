@@ -46,6 +46,12 @@ pub enum NodeOp {
     Gate { require_non_empty: bool, max_age_ms: u64 },
     /// Польовий вибір без `if/else`: обирає вхід із мінімальною енергією (weight * cost).
     SelectMin { weight_latency: u64, weight_battery: u64 },
+    /// Квантований польовий вибір (`u8` сітка потенціалів, 3-байтовий профіль, 0 overflow).
+    QSelectMin { weight_latency: u8, weight_battery: u8 },
+    /// Квантування числових/CSV даних у компактний 8-бітний пакет `TQ8` (4x стиснення).
+    Quant8,
+    /// Квантування числових/CSV даних у компактний 4-бітний пакет `TQ4` (8x стиснення).
+    Quant4,
     /// Кандидат-маршрут із фізичними метриками та криптографічним підписом `sig` (перевіряється рушієм!).
     Route {
         label: String,

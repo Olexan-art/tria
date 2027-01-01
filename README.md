@@ -1,32 +1,33 @@
-# TRIA v0.2 — Мінімальна Нелінійна Мова з Вбудованим 3D-Крипто Зв'язком
+# TRIA v0.4 — Мінімальна Нелінійна Мова з Квантуванням та 3D-Крипто Зв'язком
 
-> **Нелінійний граф вузлів + Автоматичний зв'язок між пристроями + Подвійна 3D-криптографія.**  
-> Нуль зовнішніх залежностей, чистий Rust-рушій (`tria` / `tria.exe`).
+> **Нелінійний граф вузлів + Квантування даних і Потенціалів (Q8/Q4/3B) + Автоматичний 3D-крипто зв'язок між пристроями.**  
+> Нуль зовнішніх залежностей, чистий Rust-рушій (`tria` / `tria.exe`), 0 попереджень `clippy`.
 
-## Що закладено у першій реальній ітерації мови (`v0.2`)
+## Що закладено у `TRIA v0.4`
 
 1. **Справжня нелінійна модель виконання (`src/parser.rs`, `src/ir.rs`, `src/engine.rs`):**
-   - Програма `.tria` — це **граф вузлів і потоків (`->`)**, а не лінійний скрипт.
-   - Порядок оголошення вузлів у файлі не має значення: вузол прокидається сам, щойно на його входи прийшли дані.
-   - Польовий вибір без `if/else` (`route` + `select(w_latency=..., w_battery=...)`) автоматично відкидає непідписані маршрути й обирає шлях із найменшою енергією.
-2. **Вбудований зв'язок між пристроями (`src/fabric.rs`):**
-   - Нативні вузли `peer_emit()` та `peer_recv()` працюють поверх реальних **UDP-сокетів** (готові під підключення Wi-Fi Direct, BLE, PLC, QR).
-3. **Подвійний захист (`src/crypto3d.rs`):**
-   - **3D-прив'язка (Dimensional Lock):** кожен пакет прив'язаний одночасно до `Dim X` (простір + відправник), `Dim Y` (хеш вузла графу) та `Dim Z` (точна мілісекунда `written_ms` + часовий слот `slot_id`).
-   - **Криптографія зверху:** унікальний ефемерний ключ на кожен пакет + Encrypt-then-MAC (`HMAC-SHA256` по всьому 88-байтному 3D-заголовку AAD + шифротекст) + байтове затирання ключів у RAM (`write_volatile` + `compiler_fence`).
+   - Програма `.tria` — це ациклічний **граф вузлів і потоків (`->`)** (перевірка циклів алгоритмом Кана під час `check`, явний звіт `unexecuted_nodes` без тихого успіху).
+   - Реальна криптографічна перевірка маршрутів `sig="..."` через `TRIA_TRUST_KEY` (булеве `signed=true` заборонено, порівняння за сталий час `ct_eq`).
+2. **Квантування даних і Потенціалів (`src/quant.rs`):**
+   - `quant8()` (`TQ8`, 4x стиснення) та `quant4()` (`TQ4`, 8x стиснення, 2 значення в 1 байті) із захистом від `NaN`/`Inf`, `f32`-переповнення `span`, непарних довжин і квотами до виділення пам'яті.
+   - `qselect(...)` — 3-байтовий квантований профіль маршруту (`[u8; 3]`, у 8 разів компактніший для LoRa/FM/QR) і 100% детермінована цілочисельна енергія без переповнень і `float`.
+3. **Вбудований зв'язок між пристроями (`src/fabric.rs`) + Подвійна 3D-криптографія (`src/crypto3d.rs`):**
+   - `peer_emit()` / `peer_recv()` поверх реальних UDP-сокетів із обмеженим **анти-дублікат кешем** у межах часового слота + режим фонового демона `tria daemon`.
+   - 3D-конверт `TR3D` (`Dim X: space+sender`, `Dim Y: node`, `Dim Z: ms-slot`) + Encrypt-then-MAC (`HMAC-SHA256` по 88B AAD) + `write_volatile` zeroize ключів.
 
 ## Приклади програм (`.tria`)
-- [`examples/nonlinear_hello.tria`](examples/nonlinear_hello.tria) — нелінійне виконання (вузол `Out` оголошений першим, але виконується останнім).
-- [`examples/resilient_route.tria`](examples/resilient_route.tria) — вибір маршруту через Інваріанти й Потенціали без `if/else`.
-- [`examples/peer_mesh_alert.tria`](examples/peer_mesh_alert.tria) — реальний обмін між двома пристроями по UDP у 3D-криптоконверті `TR3D`.
+- [`examples/nonlinear_hello.tria`](examples/nonlinear_hello.tria) — нелінійне виконання.
+- [`examples/resilient_route.tria`](examples/resilient_route.tria) — крипто-підписаний вибір маршруту без `if/else`.
+- [`examples/quant_telemetry.tria`](examples/quant_telemetry.tria) — квантування телеметрії `quant4()` + квантовані потенціали `qselect()`.
+- [`examples/peer_mesh_alert.tria`](examples/peer_mesh_alert.tria) — живий UDP-обмін у 3D-криптоконверті `TR3D`.
 
 ## Запуск
 ```bash
+cargo clippy --all-targets -- -D warnings
 cargo test
-cargo run --bin tria -- check     examples/nonlinear_hello.tria
-cargo run --bin tria -- run       examples/nonlinear_hello.tria
-cargo run --bin tria -- run       examples/resilient_route.tria
+TRIA_TRUST_KEY=demo-trust-key cargo run --bin tria -- run examples/quant_telemetry.tria
+TRIA_TRUST_KEY=demo-trust-key cargo run --bin tria -- run examples/resilient_route.tria
 cargo run --bin tria -- peer-demo examples/peer_mesh_alert.tria
 ```
 
-Також у репозиторії збережено результати бенчмарків у [`BENCHMARKS.md`](BENCHMARKS.md).
+Чесні бенчмарки на Linux (RAM-кеш) та Windows (NTFS + Defender) — у [`BENCHMARKS.md`](BENCHMARKS.md).

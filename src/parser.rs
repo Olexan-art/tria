@@ -265,6 +265,29 @@ fn parse_node_op(expr: &str, line_no: usize) -> Result<NodeOp, String> {
                 weight_battery,
             })
         }
+        "qselect" => {
+            let mut weight_latency = 10u8;
+            let mut weight_battery = 5u8;
+            for kv in split_args(args) {
+                if let Some((k, v)) = kv.split_once('=') {
+                    match k.trim() {
+                        "w_latency" => {
+                            weight_latency = v.trim().parse::<u64>().unwrap_or(10).min(255) as u8;
+                        }
+                        "w_battery" => {
+                            weight_battery = v.trim().parse::<u64>().unwrap_or(5).min(255) as u8;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(NodeOp::QSelectMin {
+                weight_latency,
+                weight_battery,
+            })
+        }
+        "quant8" => Ok(NodeOp::Quant8),
+        "quant4" => Ok(NodeOp::Quant4),
         "peer_emit" => Ok(NodeOp::PeerEmit),
         "peer_recv" => Ok(NodeOp::PeerRecv),
         "print" => Ok(NodeOp::Print),

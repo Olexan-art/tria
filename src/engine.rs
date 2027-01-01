@@ -167,7 +167,7 @@ pub fn execute_graph(
                 let mut best: Option<(u64, Signal)> = None;
                 for s in inputs {
                     let Some((signed, lat, bat)) = s.route_meta else {
-                        continue; // Немає метаданих довіри -> відкидаємо
+                        continue;
                     };
                     if !signed {
                         continue;
@@ -183,6 +183,66 @@ pub fn execute_graph(
                 best.map(|(e, mut sig)| {
                     sig.value = Value::Str(format!("{} (energy={})", sig.value.as_str_lossy(), e));
                     sig
+                })
+            }
+            NodeOp::QSelectMin {
+                weight_latency,
+                weight_battery,
+            } => {
+                use crate::quant::{QPotentials, QRouteProfile};
+                let qpot = QPotentials {
+                    w_latency: *weight_latency,
+                    w_battery: *weight_battery,
+                    w_staleness: 0,
+                };
+                let mut best: Option<(u32, [u8; 3], Signal)> = None;
+                for s in inputs {
+                    let Some((signed, lat, bat)) = s.route_meta else {
+                        continue;
+                    };
+                    if !signed {
+                        continue;
+                    }
+                    let prof = QRouteProfile::from_raw(lat, bat, 0);
+                    let energy = qpot.energy(prof);
+                    match &best {
+                        Some((e, _, _)) if energy >= *e => {}
+                        _ => best = Some((energy, prof.to_wire(), s)),
+                    }
+                }
+                best.map(|(e, wire, mut sig)| {
+                    sig.value = Value::Str(format!(
+                        "{} (q_energy={}, wire3B={:?})",
+                        sig.value.as_str_lossy(),
+                        e,
+                        wire
+                    ));
+                    sig
+                })
+            }
+            NodeOp::Quant8 | NodeOp::Quant4 => {
+                use crate::quant::{QuantBlock4, QuantBlock8};
+                let mut nums = Vec::new();
+                for s in &inputs {
+                    for tok in s.value.as_str_lossy().split(',') {
+                        let t = tok.trim();
+                        if !t.is_empty() {
+                            let val: f32 = t
+                                .parse()
+                                .map_err(|_| format!("QUANT_PARSE_ERR: не число '{}'", t))?;
+                            nums.push(val);
+                        }
+                    }
+                }
+                let encoded = if matches!(def.op, NodeOp::Quant8) {
+                    QuantBlock8::encode(&nums)?.to_bytes()
+                } else {
+                    QuantBlock4::encode(&nums)?.to_bytes()
+                };
+                Some(Signal {
+                    value: Value::Bytes(encoded),
+                    written_ms: current_ms,
+                    route_meta: None,
                 })
             }
             NodeOp::PeerEmit => {
