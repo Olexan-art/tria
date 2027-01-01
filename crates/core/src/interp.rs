@@ -1,8 +1,9 @@
-//! Виконавець TRIA v0.10.
+//! Виконавець TRIA v0.11.
 use crate::codec::enc;
 use crate::fast::{self, Region};
-use crate::parser::{each_expr, Block, Expr, Ix, Kind, Name, Stmt};
-use crate::plugin::Plugin;
+use crate::json;
+use crate::parser::{each_expr, plain_ix, Block, Expr, Ix, Kind, Name, Stmt};
+use crate::plugin::{Host, Plugin, HOST_FNS};
 use crate::quant::{
     qadd, qdot, qget, qlen, qmax, qmean, qmin, qscale, qsum, QuantBlock4, QuantBlock8,
     MAX_QUANT_LEN,
@@ -71,17 +72,20 @@ impl VarMeta {
 }
 
 pub struct Interp {
-    globals: Table<Value>,
+    pub(crate) globals: Table<Value>,
     meta: Table<VarMeta>,
     frames: Vec<Vec<LocalScope>>,
     /// Звільнені кадри й області: наступний виклик бере їх без виділення пам'яті.
     spare_frames: Vec<Vec<LocalScope>>,
     spare_scopes: Vec<LocalScope>,
-    fns: Table<FnDef>,
+    pub(crate) fns: Table<FnDef>,
+    pub(crate) vm: crate::vm::Cache,
     flows: Table<Expr>,
     flow_stack: Vec<String>,
     /// Синхронізація (необов'язкова).
     pub plugin: Option<Box<dyn Plugin>>,
+    /// Файли, ввід, аргументи (необов'язкові).
+    pub host: Option<Box<dyn Host>>,
     synced: HashSet<String>,
     /// Знімок вимірів плагіна для потоків.
     plugin_dims: HashMap<(String, String), Value>,
@@ -91,7 +95,7 @@ pub struct Interp {
     handlers: Vec<(String, Value, Block)>,
     firing: bool,
     rng: u64,
-    depth: usize,
+    pub(crate) depth: usize,
     pub(crate) sp: SpaceState,
     /// Вимикає швидкий рушій (для звірки результатів у тестах).
     pub slow: bool,
@@ -141,9 +145,11 @@ impl Interp {
             spare_frames: vec![],
             spare_scopes: vec![],
             fns: Table::default(),
+            vm: Default::default(),
             flows: Table::default(),
             flow_stack: vec![],
             plugin: None,
+            host: None,
             synced: HashSet::new(),
             plugin_dims: HashMap::new(),
             pending: HashMap::new(),
@@ -165,6 +171,7 @@ impl Interp {
         // Програма не читається зверху вниз: функції, потоки, простори й let видно звідусіль
         self.pending.clear();
         self.forced.clear();
+        self.vm = Default::default();
         let now = unix_ms();
         for s in prog.iter() {
             match &s.kind {
@@ -178,7 +185,7 @@ impl Interp {
                 Kind::Let(n, e) if !self.globals.contains_key(&**n) && !self.pending.contains_key(&**n) => {
                     self.pending.insert(n.to_string(), e.clone());
                 }
-                Kind::Space(n, axes, cells) => self.declare_space(n, axes, cells).map_err(|m| at(s.line, m))?,
+                Kind::Space(n, axes, cells) => self.declare_space(n, axes, cells).map_err(|m| at(s, m))?,
                 _ => {}
             }
         }
@@ -186,16 +193,16 @@ impl Interp {
         for s in prog.iter() {
             last = None;
             if let Kind::Expr(e) = &s.kind {
-                last = Some(self.eval(e).map_err(|m| at(s.line, m))?);
+                last = Some(self.eval(e).map_err(|m| at(s, m))?);
             } else if !matches!(self.exec(s)?, Ctl::Next) {
-                return Err(at(s.line, "return або break поза функцією чи циклом".into()));
+                return Err(at(s, "return або break поза функцією чи циклом".into()));
             }
         }
         Ok(last)
     }
 
     fn exec(&mut self, s: &Stmt) -> R<Ctl> {
-        self.exec_inner(s).map_err(|m| at(s.line, m))
+        self.exec_inner(s).map_err(|m| at(s, m))
     }
 
     fn exec_stmts(&mut self, b: &Block) -> R<Ctl> {
@@ -219,7 +226,7 @@ impl Interp {
     }
 
     /// Помічник зупиняється, щойно паралельна спроба втратила сенс.
-    fn tick(&self) -> R<()> {
+    pub(crate) fn tick(&self) -> R<()> {
         match &self.abort {
             Some(a) if a.load(Ordering::Relaxed) => Err("зупинено".into()),
             _ => Ok(()),
@@ -335,7 +342,11 @@ impl Interp {
             }
             Kind::Fn(n, p, b) => {
                 self.only_top("fn")?;
-                Arc::make_mut(&mut self.fns).insert(n.clone(), Arc::new((p.clone(), b.clone())));
+                // Зазвичай функцію вже додано на початку run
+                if !self.fns.get(n).is_some_and(|f| Arc::ptr_eq(&f.1, b)) {
+                    Arc::make_mut(&mut self.fns).insert(n.clone(), Arc::new((p.clone(), b.clone())));
+                    self.vm = Default::default();
+                }
             }
             Kind::On(n, b) => {
                 self.only_top("on")?;
@@ -409,7 +420,14 @@ impl Interp {
                         return res;
                     }
                 }
-                let Value::List(l) = self.eval(e)? else { return Err("for працює зі списком".into()) };
+                let l = match self.eval(e)? {
+                    Value::List(l) => l,
+                    Value::Map(m) => match keys(&m) {
+                        Value::List(l) => l,
+                        _ => return Ok(Ctl::Next),
+                    },
+                    _ => return Err("for працює зі списком або map".into()),
+                };
                 self.frames.last_mut().unwrap().push(vec![(n.clone(), Value::Nil)]);
                 let mut res = Ok(Ctl::Next);
                 for v in l.iter() {
@@ -435,7 +453,20 @@ impl Interp {
                 }))
             }
             Kind::Break => return Ok(Ctl::Break),
+            Kind::Import(p, _) => return Err(format!("import \"{}\": модулі підключає команда tria", p)),
             Kind::Space(..) => self.only_top("space")?,
+            Kind::SetAt(n, path, e) => {
+                let v = self.eval(e)?;
+                let path = self.args(path)?;
+                self.set_at(n, path, v)?;
+            }
+            Kind::Put(sp, c, ixs, e) if !self.sp.spaces.contains_key(sp) => {
+                let v = self.eval(e)?;
+                let (root, mut path) = self.dotted(sp)?;
+                path.push(Value::Str(c.clone()));
+                path.push(self.eval(plain_ix(ixs).ok_or(format!("простору '{}' немає", sp))?)?);
+                self.set_at(&root, path, v)?;
+            }
             Kind::Put(sp, c, ixs, e) => {
                 self.pure("змінювати клітинки")?;
                 let v = self.eval(e)?;
@@ -475,6 +506,40 @@ impl Interp {
         }
         self.set_global_with_meta(n.to_string(), v);
         self.fire()
+    }
+
+    /// `user.addr` -> змінна `user` і шлях `addr`. Ім'я змінної модуля саме містить крапку.
+    fn dotted(&self, s: &str) -> R<(String, Vec<Value>)> {
+        let parts: Vec<&str> = s.split('.').collect();
+        for k in (1..=parts.len()).rev() {
+            let n = parts[..k].join(".");
+            if self.peek_var(&n).is_some() || self.pending.contains_key(&n) || self.flows.contains_key(&n) {
+                return Ok((n, parts[k..].iter().map(|p| Value::Str(p.to_string())).collect()));
+            }
+        }
+        Err(format!("'{}' не оголошено: такого простору чи змінної немає", s.split('#').next().unwrap_or(s)))
+    }
+
+    fn set_at(&mut self, n: &str, path: Vec<Value>, v: Value) -> R<()> {
+        let scopes = self.frames.last_mut().unwrap().iter_mut().rev();
+        let local = scopes.flat_map(|s| s.iter_mut().rev()).find(|(k, _)| **k == *n);
+        let deep = |v: &Value| {
+            if v.depth() > MAX_DEPTH { Err(format!("списки вкладені глибше ніж на {} рівнів", MAX_DEPTH)) } else { Ok(()) }
+        };
+        if v.depth() as usize + path.len() > MAX_DEPTH as usize {
+            deep(&v)?;
+        }
+        if let Some((_, slot)) = local {
+            slot.set_at(&path, v)?;
+            return deep(slot);
+        }
+        if self.flows.contains_key(n) {
+            return Err(format!("'{}' є потоком (flow): він обчислюється сам", n));
+        }
+        let mut whole = self.global(n)?;
+        whole.set_at(&path, v)?;
+        deep(&whole)?;
+        self.assign(n, whole)
     }
 
     fn sync_plugin(&mut self) -> R<&mut Box<dyn Plugin>> {
@@ -616,7 +681,7 @@ impl Interp {
 
     fn eval(&mut self, e: &Expr) -> R<Value> {
         let v = self.eval_inner(e)?;
-        if matches!(v, Value::List(_)) && v.depth() > MAX_DEPTH {
+        if matches!(v, Value::List(_) | Value::Map(_)) && v.depth() > MAX_DEPTH {
             return Err(format!("списки вкладені глибше ніж на {} рівнів", MAX_DEPTH));
         }
         Ok(v)
@@ -716,6 +781,15 @@ impl Interp {
                 }
                 return self.eval(&Expr::Index(Box::new(Expr::Var(n.clone())), Box::new(from.clone())));
             }
+            Expr::Cell(Some(sp), n, ixs) if !self.sp.spaces.contains_key(sp) => {
+                let (root, path) = self.dotted(sp)?;
+                let i = plain_ix(ixs).ok_or(format!("простору '{}' немає", sp))?;
+                let mut v = self.eval(&Expr::Var(root))?;
+                for k in path.iter().chain([&Value::Str(n.clone())]) {
+                    v = index(&v, k)?;
+                }
+                index(&v, &self.eval(i)?)?
+            }
             Expr::Cell(Some(sp), n, ixs) if self.sp.stack.is_empty() && ixs.iter().any(|i| i.to.is_some()) => {
                 let spec = self.spec(Some(sp), n, ixs)?;
                 let small = spec.total() <= 10_000_000;
@@ -739,6 +813,14 @@ impl Interp {
                 self.eval_dim(n, d)?
             }
             Expr::List(l) => Value::list(self.args(l)?),
+            Expr::Map(l) => {
+                let mut m = Vec::with_capacity(l.len());
+                for (k, v) in l {
+                    let Value::Str(k) = self.eval(k)? else { return Err("ключ map має бути текстом".into()) };
+                    m.push((k, self.eval(v)?));
+                }
+                Value::map(m)
+            }
             Expr::Maybe(l) => {
                 let mut o = Vec::new();
                 for (v, w) in l {
@@ -786,13 +868,23 @@ impl Interp {
             Expr::Call(n, a) => {
                 // Згортка області: числа не перетворюються на список значень
                 if let Some(Expr::Cell(Some(sp), c, ixs)) = a.first() {
-                    if fast::FOLDS.contains(&n.as_str()) && self.sp.stack.is_empty() && !self.fns.contains_key(n) {
+                    if fast::FOLDS.contains(&n.as_str()) && self.sp.stack.is_empty() && !self.fns.contains_key(n) && self.sp.spaces.contains_key(sp) {
                         let spec = self.spec(Some(sp), c, ixs)?;
+                        // Спершу потоком, без зберігання області; None: потрібні всі значення одразу
+                        if a.len() == 1 || (a.len() == 2 && n == "count") {
+                            let what = if a.len() == 2 { Some(self.eval(&a[1])?) } else { None };
+                            if let Some(v) = self.fast_with(&spec, |w, r, moves| fast::run_fold(w, spec.id, r, moves, n, what.as_ref()))? {
+                                return Ok(v);
+                            }
+                            // Другий аргумент уже обчислено: вдруге його рахувати не можна
+                            if let Some(v) = what {
+                                let all = self.eval(&a[0])?;
+                                return self.call(n, vec![all, v]);
+                            }
+                        }
                         if let Some(cols) = self.fast(&spec)? {
-                            let rest = self.args(&a[1..])?;
-                            return match (rest.as_slice(), n.as_str()) {
-                                ([], _) => fast::fold_cols(n, &cols),
-                                ([v], "count") => Ok(Value::Int(cols.iter().map(|(c, n)| c.count_eq(v, *n)).sum::<usize>() as i64)),
+                            return match a.len() {
+                                1 => fast::fold_cols(n, &cols),
                                 _ => Err(format!("{}(): не ті аргументи", n)),
                             };
                         }
@@ -956,8 +1048,13 @@ impl Interp {
         (self.rng >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    fn call(&mut self, n: &str, a: Vec<Value>) -> R<Value> {
+    pub(crate) fn call(&mut self, n: &str, a: Vec<Value>) -> R<Value> {
         if let Some(f) = self.fns.get(n).cloned() {
+            if !self.slow {
+                if let Some(v) = crate::vm::call(self, n, &a) {
+                    return Ok(v);
+                }
+            }
             let (ps, b) = &*f;
             if ps.len() != a.len() {
                 return Err(format!("{}() приймає {} аргументів, а не {}", n, ps.len(), a.len()));
@@ -994,6 +1091,11 @@ impl Interp {
         }
         if quantum::is_gate(n) {
             return quantum::gate(n, a);
+        }
+        if HOST_FNS.contains(&n) {
+            self.pure(&format!("викликати {}()", n))?;
+            let host = self.host.as_mut().ok_or(format!("{}(): немає доступу до файлів і вводу", n))?;
+            return host.call(n, &a);
         }
         Ok(match (n, a.as_slice()) {
             ("sum" | "avg" | "min" | "max" | "count" | "any" | "all", [Value::List(l)]) => fold(n, l)?,
@@ -1053,6 +1155,65 @@ impl Interp {
                     let step = (b - a) / ((n - 1) as f64);
                     Value::list((0..n).map(|i| Value::Float(a + step * (i as f64))).collect())
                 }
+            }
+            ("len", [Value::Map(m)]) => Value::Int(m.len() as i64),
+            ("keys", [Value::Map(m)]) => keys(m),
+            ("values", [Value::Map(m)]) => Value::list(m.values().cloned().collect()),
+            ("has", [Value::Map(m), Value::Str(k)]) => Value::Bool(m.contains_key(k)),
+            ("get", [Value::Map(m), Value::Str(k), other]) => m.get(k).unwrap_or(other).clone(),
+            ("get", [Value::List(l), Value::Int(i), other]) => {
+                usize::try_from(*i).ok().and_then(|i| l.get(i)).unwrap_or(other).clone()
+            }
+            ("remove", [Value::Map(m), Value::Str(k)]) => {
+                let mut m = m.clone();
+                Arc::make_mut(&mut m).remove(k);
+                Value::Map(m)
+            }
+            ("to_json", [v]) => {
+                let mut s = String::new();
+                json::write(v, &mut s)?;
+                Value::Str(s)
+            }
+            ("from_json", [Value::Str(s)]) => json::read(s)?,
+            ("split", [Value::Str(s), Value::Str(by)]) if !by.is_empty() => {
+                Value::list(s.split(by.as_str()).map(|p| Value::Str(p.into())).collect())
+            }
+            ("trim", [Value::Str(s)]) => Value::Str(s.trim().into()),
+            ("upper", [Value::Str(s)]) => Value::Str(s.to_uppercase()),
+            ("lower", [Value::Str(s)]) => Value::Str(s.to_lowercase()),
+            ("replace", [Value::Str(s), Value::Str(a), Value::Str(b)]) if !a.is_empty() => Value::Str(s.replace(a.as_str(), b)),
+            ("contains", [Value::Str(s), Value::Str(p)]) => Value::Bool(s.contains(p.as_str())),
+            ("contains", [Value::List(l), v]) => Value::Bool(l.iter().any(|x| same(x, v))),
+            ("num", [Value::Str(s)]) => {
+                let s = s.trim();
+                match (s.parse::<i64>(), s.parse::<f64>()) {
+                    (Ok(n), _) => Value::Int(n),
+                    (_, Ok(f)) if f.is_finite() => Value::Float(f),
+                    _ => Value::Nil,
+                }
+            }
+            ("num", [v @ (Value::Int(_) | Value::Float(_))]) => v.clone(),
+            ("slice", [v, Value::Int(a), Value::Int(b)]) if 0 <= *a && a <= b => {
+                let (a, n) = (*a as usize, (b - a) as usize);
+                match v {
+                    Value::Str(s) => Value::Str(s.chars().skip(a).take(n).collect()),
+                    Value::List(l) => Value::list(l.iter().skip(a).take(n).cloned().collect()),
+                    _ => return Err("slice(): потрібен text або list".into()),
+                }
+            }
+            ("sort", [Value::List(l)]) => {
+                let text = l.iter().all(|v| matches!(v, Value::Str(_)));
+                let nums = l.iter().all(|v| matches!(v, Value::Int(_)) || matches!(v, Value::Float(f) if !f.is_nan()));
+                if !text && !nums {
+                    return Err("sort(): усі елементи мають бути або числами, або текстом".into());
+                }
+                let mut l = l.to_vec();
+                l.sort_by(|a, b| match (a, b) {
+                    (Value::Str(a), Value::Str(b)) => a.cmp(b),
+                    (Value::Int(a), Value::Int(b)) => a.cmp(b),
+                    _ => a.num().unwrap_or(0.0).total_cmp(&b.num().unwrap_or(0.0)),
+                });
+                Value::list(l)
             }
             ("pi", []) => Value::Float(std::f64::consts::PI),
             ("sqrt", [v]) => match v.num()? {
@@ -1162,7 +1323,9 @@ impl Interp {
                 | "now_ms" | "seed" | "quant8" | "quant4" | "dequant" | "qdot" | "qsum" | "qmean" | "qmin" | "qmax"
                 | "collapse" | "likely" | "chance" | "expect" | "entropy" | "sum" | "avg" | "min" | "max" | "count"
                 | "any" | "all" | "join" | "point" | "computed" | "pi" | "sqrt" | "sin" | "cos" | "abs" | "floor"
-                | "round" | "div" | "bit" | "qubits" | "amps" | "outcomes" | "measure" | "observe" | "entanglement",
+                | "round" | "div" | "bit" | "qubits" | "amps" | "outcomes" | "measure" | "observe" | "entanglement"
+                | "keys" | "values" | "has" | "get" | "remove" | "to_json" | "from_json" | "split" | "trim" | "upper"
+                | "lower" | "replace" | "contains" | "num" | "slice" | "sort",
                 _,
             ) => return Err(format!("{}(): не ті аргументи", n)),
             _ => return Err(format!("функції '{}' немає", n)),
@@ -1177,6 +1340,8 @@ struct Shared {
     fns: Table<FnDef>,
     flows: Table<Expr>,
     synced: HashSet<String>,
+    /// Лише імена: `s.a[0]` у помічника має лишитися простором, а не змінною.
+    spaces: HashMap<String, Arc<Space>>,
     frame: Vec<LocalScope>,
 }
 impl Shared {
@@ -1187,6 +1352,7 @@ impl Shared {
             fns: i.fns.clone(),
             flows: i.flows.clone(),
             synced: i.synced.clone(),
+            spaces: i.sp.spaces.clone(),
             frame: i.frames.last().cloned().unwrap_or_default(),
         }
     }
@@ -1197,13 +1363,19 @@ impl Shared {
         w.fns = self.fns.clone();
         w.flows = self.flows.clone();
         w.synced = self.synced.clone();
+        w.sp.spaces = self.spaces.clone();
         w.frames = vec![self.frame.clone()];
         w
     }
 }
 
-fn index(l: &Value, i: &Value) -> R<Value> {
+fn keys(m: &crate::value::Fields) -> Value {
+    Value::list(m.keys().map(|k| Value::Str(k.clone())).collect())
+}
+
+pub(crate) fn index(l: &Value, i: &Value) -> R<Value> {
     match (l, i) {
+        (Value::Map(m), Value::Str(k)) => m.get(k).cloned().ok_or_else(|| format!("немає поля '{}'", k)),
         (Value::List(l), Value::Int(i)) => {
             let v = usize::try_from(*i).ok().and_then(|k| l.get(k));
             v.cloned().ok_or_else(|| format!("немає елемента {} (довжина {})", i, l.len()))
@@ -1212,7 +1384,7 @@ fn index(l: &Value, i: &Value) -> R<Value> {
             let idx = usize::try_from(*i).map_err(|_| format!("від'ємний індекс {}", i))?;
             Ok(Value::Float(qget(b, idx)?))
         }
-        _ => Err("індекс: список[ціле] або quant[ціле]".into()),
+        (l, i) => Err(format!("індекс: list[int], quant[int] або map[text], а не {}[{}]", l.type_name(), i.type_name())),
     }
 }
 
@@ -1233,8 +1405,12 @@ fn quick_int(op: &str, a: i64, b: i64) -> Option<Value> {
     })
 }
 
-fn at(line: usize, m: String) -> String {
-    if m.starts_with("Рядок ") { m } else { format!("Рядок {}: {}", line, m) }
+fn at(s: &Stmt, m: String) -> String {
+    match &s.file {
+        _ if m.starts_with("Рядок ") => m,
+        Some(f) => format!("Рядок {} ({}): {}", s.line, f, m),
+        None => format!("Рядок {}: {}", s.line, m),
+    }
 }
 
 /// Згортання списку; nil (немає даних) пропускається.
@@ -1340,6 +1516,12 @@ pub(crate) fn binop(op: &str, a: &Value, b: &Value) -> R<Value> {
         }
         ("+", Str(_), _) | ("+", _, Str(_)) => Str(format!("{}{}", a, b)),
         ("+", List(x), List(y)) => Value::list(x.iter().chain(y.iter()).cloned().collect()),
+        ("+", Map(x), Map(y)) => {
+            let mut m = x.clone();
+            let all = Arc::make_mut(&mut m);
+            y.iter().for_each(|(k, v)| all.insert(k.clone(), v.clone()));
+            Map(m)
+        }
         ("+", Quant(x), Quant(y)) => Quant(qadd(x, y)?),
         ("*", Quant(x), Int(_) | Float(_)) => Quant(qscale(x, b.num()?)?),
         ("*", Int(_) | Float(_), Quant(y)) => Quant(qscale(y, a.num()?)?),
@@ -1418,6 +1600,9 @@ impl Interp {
     }
 
     fn spec(&mut self, sp: Option<&str>, cell: &str, ixs: &[Ix]) -> R<Spec> {
+        if self.abort.is_some() {
+            return Err("помічник не рахує простори".into());
+        }
         let here = self.here().cloned();
         let (space, base) = match sp {
             Some(n) => {
@@ -1867,6 +2052,13 @@ impl Interp {
                     out.dims.insert((n.clone(), d.clone()));
                     found.push((None, n.clone()));
                 }
+                Expr::Cell(Some(s), ..) if !self.sp.spaces.contains_key(s) => {
+                    let mut at = s.as_str();
+                    while !at.is_empty() {
+                        found.push((None, at.to_string()));
+                        at = at.rfind('.').map_or("", |i| &at[..i]);
+                    }
+                }
                 Expr::Cell(s, n, _) => {
                     out.moves = true;
                     found.push((s.clone(), n.clone()));
@@ -1939,6 +2131,10 @@ impl Interp {
 
     /// Плоский векторний рушій. None = правило для нього заскладне, рахуємо звичайним шляхом.
     fn fast(&mut self, spec: &Spec) -> R<Option<fast::Cols>> {
+        self.fast_with(spec, |w, r, moves| fast::run(w, spec.id, r, moves))
+    }
+
+    fn fast_with<T>(&mut self, spec: &Spec, go: impl FnOnce(&fast::World, Region, bool) -> Option<(T, usize)>) -> R<Option<T>> {
         let total = spec.total();
         if self.slow || !(4096..=100_000_000).contains(&total) || !self.sp.stack.is_empty() || self.sp.worker {
             return Ok(None);
@@ -1953,7 +2149,7 @@ impl Interp {
             }
         }
         let w = fast::World { sp: &self.sp, globals: &self.globals, fns: &self.fns, dims: &dims };
-        let Some((cols, n)) = fast::run(&w, spec.id, region, needs.moves) else { return Ok(None) };
+        let Some((cols, n)) = go(&w, region, needs.moves) else { return Ok(None) };
         self.sp.computed += n;
         self.fast_runs += 1;
         Ok(Some(cols))

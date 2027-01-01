@@ -1,6 +1,6 @@
 //! Значення мови TRIA.
 use crate::quantum::Reg;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -28,7 +28,34 @@ impl Items {
     }
 }
 
-/// Найбільша вкладеність списків. Глибші значення переповнили б стек під час друку чи звільнення.
+/// Словник: текстові ключі за абеткою. Так само спільний для всіх власників.
+#[derive(Clone, Debug)]
+pub struct Fields {
+    m: BTreeMap<String, Value>,
+    depth: u32,
+}
+impl PartialEq for Fields {
+    fn eq(&self, o: &Fields) -> bool {
+        self.m == o.m
+    }
+}
+impl std::ops::Deref for Fields {
+    type Target = BTreeMap<String, Value>;
+    fn deref(&self) -> &Self::Target {
+        &self.m
+    }
+}
+impl Fields {
+    pub fn insert(&mut self, k: String, v: Value) {
+        self.depth = self.depth.max(v.depth() + 1);
+        self.m.insert(k, v);
+    }
+    pub fn remove(&mut self, k: &str) {
+        self.m.remove(k);
+    }
+}
+
+/// Найбільша вкладеність списків і словників. Глибші значення переповнили б стек під час друку чи звільнення.
 pub const MAX_DEPTH: u32 = 1000;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +66,7 @@ pub enum Value {
     Bool(bool),
     Str(String),
     List(Arc<Items>),
+    Map(Arc<Fields>),
     /// Квантовані числа (готовий пакет TQ8/TQ4).
     Quant(Vec<u8>),
     /// Кілька можливих станів із ймовірностями (сума = 1).
@@ -54,9 +82,44 @@ impl Value {
         let depth = v.iter().map(|x| x.depth()).max().unwrap_or(0) + 1;
         Value::List(Arc::new(Items { v, depth }))
     }
+    /// З однакових ключів лишається останній.
+    pub fn map(l: Vec<(String, Value)>) -> Value {
+        let depth = l.iter().map(|x| x.1.depth()).max().unwrap_or(0) + 1;
+        Value::Map(Arc::new(Fields { m: l.into_iter().collect(), depth }))
+    }
+
+    /// Міняє елемент за шляхом: `значення[a][b] = v`. Решта власників бачить старе значення.
+    pub fn set_at(&mut self, path: &[Value], v: Value) -> Result<(), String> {
+        let Some((k, rest)) = path.split_first() else {
+            *self = v;
+            return Ok(());
+        };
+        match (self, k) {
+            (Value::List(l), Value::Int(i)) => {
+                let n = l.len();
+                let at = usize::try_from(*i).ok().filter(|i| *i < n).ok_or(format!("немає елемента {} (довжина {})", i, n))?;
+                let l = Arc::make_mut(l);
+                l.v[at].set_at(rest, v)?;
+                l.depth = l.depth.max(l.v[at].depth() + 1);
+            }
+            (Value::Map(m), Value::Str(k)) => {
+                let m = Arc::make_mut(m);
+                if !rest.is_empty() && !m.m.contains_key(k) {
+                    return Err(format!("немає поля '{}'", k));
+                }
+                let slot = m.m.entry(k.clone()).or_insert(Value::Nil);
+                slot.set_at(rest, v)?;
+                m.depth = m.depth.max(slot.depth() + 1);
+            }
+            (s, k) => return Err(format!("{}[{}]: індекс для зміни має бути список[int] або map[text]", s.type_name(), k.type_name())),
+        }
+        Ok(())
+    }
+
     pub fn depth(&self) -> u32 {
         match self {
             Value::List(l) => l.depth,
+            Value::Map(m) => m.depth,
             Value::Maybe(l) => l.iter().map(|x| x.0.depth()).max().unwrap_or(0),
             _ => 0,
         }
@@ -70,6 +133,7 @@ impl Value {
             Value::Bool(_) => "bool",
             Value::Str(_) => "text",
             Value::List(_) => "list",
+            Value::Map(_) => "map",
             Value::Quant(_) => "quant",
             Value::Maybe(_) => "maybe",
             Value::Qubits(_) => "qubits",
@@ -161,6 +225,13 @@ impl fmt::Display for Value {
                     write!(f, "{}{}", if i > 0 { ", " } else { "" }, v)?;
                 }
                 write!(f, "]")
+            }
+            Value::Map(m) => {
+                write!(f, "{{")?;
+                for (i, (k, v)) in m.iter().enumerate() {
+                    write!(f, "{}{}: {}", if i > 0 { ", " } else { "" }, k, v)?;
+                }
+                write!(f, "}}")
             }
             Value::Maybe(l) => {
                 write!(f, "?{{")?;

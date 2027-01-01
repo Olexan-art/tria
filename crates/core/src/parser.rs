@@ -18,6 +18,8 @@ pub enum Expr {
     Dim(String, String),
     List(Vec<Expr>),
     Maybe(Vec<(Expr, Expr)>),
+    /// `{ім'я: значення, "ключ": значення}`
+    Map(Vec<(Expr, Expr)>),
     Un(&'static str, Box<Expr>),
     Bin(&'static str, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
@@ -55,6 +57,8 @@ pub type Name = Arc<str>;
 #[derive(Clone, Debug)]
 pub struct Stmt {
     pub line: usize,
+    /// Файл модуля; None для головної програми.
+    pub file: Option<Name>,
     pub kind: Kind,
 }
 
@@ -74,16 +78,20 @@ pub enum Kind {
     For(Name, Expr, Block),
     Return(Option<Expr>),
     Break,
+    /// `import "файл" as ім'я`
+    Import(String, String),
     /// Назва, осі (ім'я, скільки їх), правила клітинок.
     Space(String, Vec<(String, Option<usize>)>, Vec<(String, Expr)>),
     Put(String, String, Vec<Ix>, Expr),
+    /// `змінна[a].b = значення`: змінна, шлях, значення.
+    SetAt(String, Vec<Expr>, Expr),
     Expr(Expr),
 }
 
 const KEYWORDS: &[&str] = &[
     "let", "flow", "sync", "via", "channel", "device", "fn", "on", "if", "else", "while", "for", "in", "return",
     "break", "true", "false", "nil", "and", "or", "not",
-    "space", "burst",
+    "space", "burst", "import",
 ];
 const SYMS: &[&str] = &[
     "==", "!=", "<=", ">=", "=>", "|>", "?{", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "{", "}", "[", "]", ",", ":", "@", "..", ".",
@@ -267,7 +275,7 @@ impl P {
         if self.same_line() && !self.is("}") && self.peek() != &Tok::Eof {
             return self.err("кожна інструкція має бути з нового рядка");
         }
-        Ok(Stmt { line, kind })
+        Ok(Stmt { line, file: None, kind })
     }
 
     fn kind(&mut self) -> Result<Kind, String> {
@@ -352,6 +360,12 @@ impl P {
                 Kind::Return(if none { None } else { Some(self.expr()?) })
             }
             "break" => Kind::Break,
+            "import" => {
+                let Tok::Lit(Value::Str(path)) = self.peek().clone() else { return self.err("очікувався файл модуля в лапках") };
+                self.next();
+                self.want("as")?;
+                Kind::Import(path, self.name()?)
+            }
             "space" => {
                 let n = self.name()?;
                 self.want("[")?;
@@ -391,7 +405,10 @@ impl P {
                         Expr::Var(n) => Kind::Assign(n, rhs),
                         Expr::Dim(n, d) => Kind::AssignDim(n, d, rhs),
                         Expr::Cell(Some(s), c, i) => Kind::Put(s, c, i, rhs),
-                        _ => return self.err("присвоїти можна лише імені, виміру (x@вимір) або простір.клітинка[...]"),
+                        e => match target(e) {
+                            Some((n, path)) => Kind::SetAt(n, path, rhs),
+                            None => return self.err("присвоїти можна лише імені, x@вимір, x[індекс], x.поле або простір.клітинка[...]"),
+                        },
                     }
                 } else {
                     Kind::Expr(e)
@@ -497,7 +514,11 @@ impl P {
             }
         }
         let mut e = self.atom()?;
-        while self.is("[") && self.same_line() {
+        while (self.is("[") || self.is(".")) && self.same_line() {
+            if self.eat(".") {
+                e = Expr::Index(Box::new(e), Box::new(Expr::Lit(Value::Str(self.name()?))));
+                continue;
+            }
             if let Expr::Var(n) = e {
                 e = Expr::Cell(None, n, self.ixs()?);
                 continue;
@@ -559,6 +580,25 @@ impl P {
         if self.eat("[") {
             return Ok(Expr::List(self.list("]")?));
         }
+        if self.eat("{") {
+            let mut v = Vec::new();
+            while !self.eat("}") {
+                let named = matches!(self.t.get(self.i + 1), Some((Tok::Sym(":"), _)));
+                let k = match self.peek().clone() {
+                    Tok::Id(k) if named => {
+                        self.next();
+                        Expr::Lit(Value::Str(k))
+                    }
+                    _ => self.expr()?,
+                };
+                self.want(":")?;
+                v.push((k, self.expr()?));
+                if !self.is("}") {
+                    self.want(",")?;
+                }
+            }
+            return Ok(Expr::Map(v));
+        }
         let burst = self.eat("burst");
         if burst && !self.is("{") {
             return self.err("очікувалось '{' після burst");
@@ -607,9 +647,24 @@ impl P {
             return self.call(n, None, args);
         }
         if self.is(".") && self.same_line() {
-            self.next();
-            let c = self.name()?;
-            return Ok(Expr::Cell(Some(n), c, self.ixs()?));
+            let mut path = vec![self.arrow_var(&n).cloned().unwrap_or(n)];
+            while self.is(".") && self.same_line() {
+                self.next();
+                path.push(self.name()?);
+            }
+            let last = path.pop().unwrap_or_default();
+            if self.is("(") && self.same_line() {
+                self.next();
+                let args = self.call_args()?;
+                return self.call(format!("{}.{}", path.join("."), last), None, args);
+            }
+            if self.is("[") && self.same_line() {
+                return Ok(Expr::Cell(Some(path.join(".")), last, self.ixs()?));
+            }
+            path.push(last);
+            let mut path = path.into_iter();
+            let root = Expr::Var(path.next().unwrap_or_default());
+            return Ok(path.fold(root, |e, f| Expr::Index(Box::new(e), Box::new(Expr::Lit(Value::Str(f))))));
         }
         if self.eat("@") {
             // Після @ дозволене й ключове слово: alert@via
@@ -621,6 +676,35 @@ impl P {
             return Ok(Expr::Dim(n, d));
         }
         Ok(Expr::Var(self.arrow_var(&n).cloned().unwrap_or(n)))
+    }
+}
+
+/// Один звичайний індекс, без осі та діапазону.
+pub fn plain_ix(l: &[Ix]) -> Option<&Expr> {
+    match l {
+        [Ix { axis: None, from, to: None }] => Some(from),
+        _ => None,
+    }
+}
+
+/// Розкладає ліву частину присвоєння на змінну та шлях усередину неї.
+fn target(e: Expr) -> Option<(String, Vec<Expr>)> {
+    match e {
+        Expr::Var(n) => Some((n, vec![])),
+        Expr::Index(a, i) => {
+            let (n, mut path) = target(*a)?;
+            path.push(*i);
+            Some((n, path))
+        }
+        Expr::Cell(None, n, l) => Some((n, vec![plain_ix(&l)?.clone()])),
+        Expr::Cell(Some(s), c, l) => {
+            let mut names = s.split('.').chain([c.as_str()]);
+            let root = names.next()?.to_string();
+            let mut path: Vec<Expr> = names.map(|f| Expr::Lit(Value::Str(f.into()))).collect();
+            path.push(plain_ix(&l)?.clone());
+            Some((root, path))
+        }
+        _ => None,
     }
 }
 
@@ -638,7 +722,7 @@ pub fn each_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     match e {
         Expr::Lit(_) | Expr::Var(_) | Expr::Dim(..) => {}
         Expr::List(l) | Expr::Call(_, l) => l.iter().for_each(|e| each_expr(e, f)),
-        Expr::Maybe(l) | Expr::Burst(l) => l.iter().for_each(|(a, b)| {
+        Expr::Maybe(l) | Expr::Burst(l) | Expr::Map(l) => l.iter().for_each(|(a, b)| {
             each_expr(a, f);
             each_expr(b, f);
         }),
@@ -675,7 +759,12 @@ pub fn each_in_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
                 each_expr(&Expr::Cell(Some(s.clone()), c.clone(), i.clone()), f);
                 each_expr(e, f);
             }
-            Kind::Return(None) | Kind::Break => {}
+            Kind::SetAt(n, l, e) => {
+                each_expr(&Expr::Var(n.clone()), f);
+                l.iter().for_each(|e| each_expr(e, f));
+                each_expr(e, f);
+            }
+            Kind::Return(None) | Kind::Break | Kind::Import(..) => {}
         }
     }
 }

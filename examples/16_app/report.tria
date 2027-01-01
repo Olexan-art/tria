@@ -1,0 +1,16 @@
+# Модуль: усі імена тут належать йому. Ззовні: report.summary(...)
+fn summary(rows) {
+  let by = {}
+  for r in rows {
+    by[r.city] = get(by, r.city, 0) + r.sum
+  }
+  return by
+}
+fn top(by) {
+  let best = nil
+  for k in by {
+    if best == nil { best = k }
+    if by[k] > by[best] { best = k }
+  }
+  return best
+}

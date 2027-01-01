@@ -557,6 +557,167 @@ fn threaded_gates_match_definition() {
         close(&dist(&s), &[(1, 1.0)]);
     }
 }
+#[test]
+fn maps_and_paths() {
+    assert_eq!(out("let u = {name: \"Олег\", age: 30, tags: [1, 2]}\nprint(u.name, u[\"age\"], u.tags[1], len(u), type(u))\nprint(u)"), "Олег 30 2 3 map|{age: 30, name: Олег, tags: [1, 2]}");
+    assert_eq!(out("let u = {a: {b: [1, {c: 5}]}}\nlet old = u\nu.a.b[1].c = 7\nu.a.d = 8\nu[\"x\"] = 9\nprint(u)\nprint(old, u@ver)"), "{a: {b: [1, {c: 7}], d: 8}, x: 9}|{a: {b: [1, {c: 5}]}} 4");
+    assert_eq!(out("let l = [1, 2, 3]\nl[1] = 20\nprint(l, l@prev)\nlet k = \"dyn\"\nprint({(k): 1, \"два слова\": 2})"), "[1, 20, 3] [1, 2, 3]|{dyn: 1, два слова: 2}");
+    assert_eq!(out("let m = {b: 1, a: 2}\nprint(keys(m), values(m), has(m, \"a\"), get(m, \"z\", 0), remove(m, \"a\"), m + {a: 5, c: 6})\nfor k in m { print(k) }"), "[a, b] [2, 1] true 0 {b: 1} {a: 5, b: 1, c: 6}|a|b");
+    assert_eq!(out("let l = [{n: 2}, {n: 1}]\nprint(l |> map(x => x.n) |> sum(), l[0].n, l |> map(x => {n: x.n + 1}), {} == {}, l |> filter(x => x.n > 1) |> len())"), "3 2 [{n: 3}, {n: 2}] true 1");
+    // Словник у змінній, оголошеній нижче, у правилі простору та в on
+    assert_eq!(out("print(cfg.lim.max[0])\nlet cfg = {lim: {max: [4]}}\nspace s[x] {\na = x + cfg.lim.max[0]\n}\nprint(s.a[1])\non cfg { print(\"on\") }\ncfg.lim.max[0] = 10\nprint(s.a[1], sum(s.a[0..9999]))"), "4|5|on|11 50095000");
+    for s in ["let m = {a: 1}\nm.b", "let m = {a: 1}\nm.b.c = 1", "let l = [1]\nl[1] = 2", "let l = [1]\nl[-1] = 2", "{1: 2}", "let m = {a: 1}\nm[0]", "let x = 1\nx.y = 2", "zz.y = 1", "zz.y[0]",
+        "flow f = {a: 1}\nf.a = 2", "let m = {}\nfor i in range(0, 2000) { m = {m: m} }", "1.x", "user.f(1)", "let m = {a: 1}\nspace s[x] {\na = f()\n}\nfn f() {\nm.a = 2\nreturn 1\n}\ns.a[0]"] {
+        let e = run(s).expect_err(s);
+        assert!(e.starts_with("Рядок "), "{s}: {e}");
+    }
+    let mut b = vec![];
+    let v = Value::map(vec![("ключ".into(), Value::list(vec![Value::Int(1), Value::map(vec![])]))]);
+    tria_core::codec::enc(&v, &mut b, 0).unwrap();
+    assert_eq!(tria_core::codec::dec(&mut &b[..], 0), Some(v));
+    assert_eq!(tria_core::codec::dec(&mut &b[..b.len() - 1], 0), None);
+}
+#[test]
+fn json_roundtrip_and_errors() {
+    use tria_core::json::{read, write};
+    for s in [r#"{"a":[1,-2.5,1e300,true,null],"б":{"x":"\"\\\n\u0001"}}"#, "[]", "{}", "0", "2.0", "-9223372036854775808"] {
+        let v = read(s).unwrap();
+        let mut o = String::new();
+        write(&v, &mut o).unwrap();
+        assert_eq!(read(&o).unwrap(), v, "{s}");
+    }
+    assert_eq!(read(r#" "\ud83d\ude00\u0407\/" "#).unwrap(), Value::Str("😀Ї/".into()));
+    assert_eq!(read("99999999999999999999").unwrap(), Value::Float(1e20));
+    for s in ["", "[1,]", "{\"a\"}", "{a:1}", "01", "1.", "-", "1e", "\"", "\"\\", "\"\\u12", "\"\\ud800\"", "\"\\ud800\\u0041\"", "[1] 2", "nul", "1e999", "\"\n\"", "{\"a\":1,}"] {
+        assert!(read(s).is_err(), "{s}");
+    }
+    assert!(read(&"[".repeat(100_000)).is_err());
+    assert!(write(&Value::Float(f64::NAN), &mut String::new()).is_err());
+    assert_eq!(out("let d = from_json(\"{\\\"n\\\": [1, 2]}\")\nd.n[0] = 5\nprint(to_json(d))"), "{\"n\":[5,2]}");
+}
+#[test]
+fn text_functions() {
+    assert_eq!(out("print(split(\"a,b,,c\", \",\"), trim(\"  х \") + \"|\", upper(\"їжак\"), lower(\"ЇЖАК\"), replace(\"aXbX\", \"X\", \"-\"))"), "[a, b, , c] х| ЇЖАК їжак a-b-");
+    assert_eq!(out("print(num(\" 42 \"), num(\"1.5\"), num(\"abc\"), num(7), contains(\"привіт\", \"иві\"), contains([1, 2], 2), slice(\"привіт\", 1, 3), slice([1, 2, 3], 1, 9))"), "42 1.5 nil 7 true true ри [2, 3]");
+    assert_eq!(out("print(sort([3, 1.5, 2]), sort([\"б\", \"а\"]), sort([]))"), "[1.5, 2, 3] [а, б] []");
+    for s in ["sort([1, \"a\"])", "split(\"a\", \"\")", "slice(\"a\", 2, 1)", "slice(\"a\", -1, 1)"] {
+        assert!(run(s).is_err(), "{s}");
+    }
+}
+/// Функції на швидкому виконавці дають те саме, що й звичайний шлях, включно з помилками.
+#[test]
+fn compiled_functions_equal_interpreted() {
+    let fns = [
+        "fn f(n) {\nif n < 2 { return n }\nreturn f(n - 1) + f(n - 2)\n}", "fn f(n) {\nlet a = 0\nfor i in range(0, n) {\nif i == 7 { break }\nlet b = i * 2\na = a + b\n}\nreturn a\n}",
+        "fn f(n) {\nlet l = []\nlet i = 0\nwhile i < n {\nl = push(l, i * i)\ni = i + 1\n}\nl[0] = \"z\"\nreturn [l, len(l), sum(slice(l, 1, 99))]\n}",
+        "fn f(n) {\nlet x = 1\nif n > 3 {\nlet x = 2\nx = x + 5\n}\nlet x = x + 10\nreturn x\n}", "fn f(n) { let q = n }", "fn f(n) { return g }", "fn f(n) { return late + n }",
+        "fn f(n) { return 100 / (n - 5) }", "fn f(n) { return 9223372036854775800 + n * 2 }", "fn f(n) { return -n % 3 + n / 4 - 0.5 }", "fn f(n) { return [1, 2, 3][n] }",
+        "fn f(n) { return if n > 4 and 10 / n > 1 or n == 2 { \"a\" + n } else { nil } }", "fn f(n) { return n and true }", "fn f(n) {\nif n { return 1 }\n}", "fn f(n) { return f(n + 1) }",
+        "fn f(n) {\nlet m = {a: [n], b: {c: 1}}\nm.a[0] = n + 1\nm.b.c = m.a[0] * 2\nlet s = \"\"\nfor k in m { s = s + k }\nreturn [m, s, has(m, \"a\"), m.b.c]\n}",
+        "fn f(n) { return h(n, 1) + h(n) }\nfn h(a, b) { return a }", "fn f(n) { return h(n, 1) }\nfn h(a, b) {\nif a == 0 { return b }\nreturn f(a - 1) + 1\n}", "fn f(n) {\nlet m = ?{1: 1, n: 1}\nreturn m + n\n}",
+        "fn f(n) { return u + n }", "fn f(n) { return if u > n { 1 } else { 2 } }", "fn f(n) {\ng = g + n\nreturn g\n}", "fn f(n) { return sqrt(n - 5) }", "fn f(n) { return x(n) }\nfn x(n) { break }",
+        "fn f(n) {\nlet a = [1, 2]\nlet b = a\na = push(a, a)\na[0] = b\nreturn [a, b]\n}", "fn f(n) { return s.a[n] + 1 }", "fn f(n) { return zz }", "fn f(n) { return l[n] + l[0] }", "fn f(n) { return 1.5 * n > 4.5 == (n * 1.0 >= 4) }",
+        "fn f(n) {\nlet t = 0\nfor v in [1, 2.5, n] { t = t + v }\nreturn t\n}", "fn f(n) { return not (n == 2) != true }", "fn f(n) { return len(n) }", "fn f(n) { return len(\"їжак\") + n }",
+    ];
+    for body in fns {
+        for call in ["f(0)", "f(3)", "f(5)", "f(12)", "f(2.5)", "f(\"q\")", "range(0, 20) |> map(v => f(v))"] {
+            let src = format!("{body}\nlet g = 4\nlet u = ?{{1: 1, 9: 1}}\nlet l = [5, 6]\nspace s[x] {{\na = x * 3\n}}\nprint({call}, g)\nprint({call}, g)\nlet late = 2");
+            let go = |slow: bool| {
+                let src = src.clone();
+                let run = move || {
+                    let mut i = Interp::new();
+                    i.slow = slow;
+                    i.capture = Some(vec![]);
+                    let r = i.run(&parse(&src).unwrap()).map(|_| ());
+                    (r, i.capture.unwrap())
+                };
+                std::thread::Builder::new().stack_size(512 << 20).spawn(run).unwrap().join().unwrap()
+            };
+            assert_eq!(go(false), go(true), "{src}");
+        }
+    }
+}
+#[test]
+fn modules() {
+    use std::collections::HashMap;
+    let files: HashMap<&str, &str> = HashMap::from([
+        ("geo", "let scale = 2\nlet hits = 0\nlet cfg = {deep: [7, 8]}\nfn area(w, h) {\nhits = hits + 1\nreturn mul(w, h) * scale\n}\nfn mul(a, b) { return a * b }\nspace grid[x, y] {\nv = x * scale + bump\nbump = y\n}\nfn param(scale) {\nlet hits = scale\nhits = hits + 1\nreturn hits\n}\nfn arrow() { return [1, 2] |> map(scale => scale + 1) }"),
+        ("top", "import \"geo\" as g\nfn twice(w) { return g.area(w, 1) + g.area(w, 1) }\nfn hits() { return g.hits }"),
+        ("a", "import \"b\" as b"), ("b", "import \"a\" as a"), ("broken", "let = 1"), ("fails", "fn f() {\nreturn 1 / 0\n}"), ("nested", "import \"broken\" as q"),
+    ]);
+    let go = |s: &str| -> Result<String, String> {
+        let p = tria_core::modules::Linker::default().link(&parse(s)?, None, &mut |_, f| {
+            files.get(f).map(|t| (f.to_string(), t.to_string())).ok_or(format!("немає {f}"))
+        })?;
+        let mut i = Interp::new();
+        i.capture = Some(vec![]);
+        i.run(&p)?;
+        Ok(i.capture.unwrap().join("|"))
+    };
+    // Однакові імена в різних файлах не заважають одне одному
+    assert_eq!(go("import \"geo\" as geo\nlet scale = 100\nfn mul(a, b) { return 0 }\nprint(geo.area(3, 4), geo.scale, scale, geo.hits, mul(1, 1))").unwrap(), "24 2 100 1 0");
+    assert_eq!(go("import \"geo\" as geo\nprint(geo.grid.v[3, 1], sum(geo.grid.v[0..99, 0..99]), geo.cfg.deep[1], geo.cfg.deep, geo.param(5), geo.arrow())").unwrap(), "7 1485000 8 [7, 8] 6 [2, 3]");
+    // Модуль, імпортований двома шляхами, один
+    assert_eq!(go("import \"geo\" as x\nimport \"top\" as top\nprint(top.twice(5), x.hits, top.hits())").unwrap(), "20 2 2");
+    assert_eq!(go("import \"geo\" as geo\nfn f(geo) { return geo.w }\nprint(f({w: 5}))\non n { print(geo.area(1, n)) }\nlet n = 1\nn = 3").unwrap(), "5|6");
+    for (s, want) in [("import \"a\" as a", "по колу"), ("import \"zz\" as z", "немає zz"), ("import \"broken\" as b", "(broken)"), ("import \"nested\" as b", "(broken)"), ("import \"geo\" as geo\nprint(geo.nope)", "немає змінної"),
+        ("import \"geo\" as geo\nprint(geo.nope())", "немає функції"), ("import \"geo\" as geo\ngeo.scale = 5", "належить модулю"), ("import \"geo\" as geo\ngeo.cfg.deep[0] = 5", "належить модулю"), ("import \"geo\" as geo\nlet geo = 1", "зайняте"),
+        ("import \"fails\" as f\nf.f()", "Рядок 2 (fails): ділення"), ("import \"geo\" as geo\nprint(geo)", "є модулем"), ("import \"geo\" as g\nimport \"top\" as g", "інший модуль")] {
+        let e = go(s).expect_err(s);
+        assert!(e.starts_with("Рядок ") && e.contains(want), "{s}: {e}");
+    }
+    assert!(run("import \"geo\" as geo").is_err());
+}
+#[test]
+fn global_change_keeps_unrelated_cells() {
+    let base = "let k = 1\nlet q = 1\nspace s[x] {\nheavy = x * q\na = heavy + k\nb = a * 2\n}\nlet r = s.b[0..99]\nlet c = computed()\n";
+    // heavy не читає k, тож перераховуються лише a і b
+    assert_eq!(out(&format!("{base}k = 5\nprint(sum(s.b[0..99]), computed() - c)")), "10900 200");
+    assert_eq!(out(&format!("{base}q = 2\nprint(sum(s.b[0..99]), computed() - c)")), "20000 300");
+    assert_eq!(out(&format!("{base}k = 5\nlet w = s.b[0..99]\ns.heavy[3] = 0\nk = 6\nprint(s.b[3], s.b[4])")), "12 20");
+    assert_eq!(out("let k = 1\nspace p[x] {\nv = k\n}\nspace s[x] {\na = p.v[x]\n}\nprint(s.a[0])\nk = 2\nprint(s.a[0])"), "1|2");
+}
+#[test]
+fn streamed_folds_equal_stored() {
+    let sp = "space s[x, y] {\ni = (x * 31 + y * 17) % 100 - 50\nf = i / 7\nb = i > 0\nt = if b { \"a\" } else { \"b\" }\nn = if b { nil } else { i }\nm = if x > 50 { i } else { f }\nbig = 9223372036854775800 - x\nk = 2.5\nh = if b { i / 2 } else { 0 }\ng = if x < 150 { i } else { f }\ne = if x < 150 { f } else { i }\no = if b { nil } else { if x > 9 { i } else { f } }\nr = if b { big } else { f }\n}\n";
+    for c in ["i", "f", "b", "t", "n", "m", "big", "k", "h", "g", "e", "o", "r"] {
+        for f in ["sum", "avg", "min", "max", "count", "any", "all"] {
+            both(&format!("{sp}print({f}(s.{c}[0..299, 0..199]))"));
+        }
+        both(&format!("{sp}print(count(s.{c}[0..299, 0..199], 3), count(s.{c}[0..299, 0..199], \"a\"))"));
+    }
+    assert_eq!(out(&format!("{sp}let n = 0\nfn bump() {{\nn = n + 1\nreturn 3\n}}\nlet c = count(s.m[0..299, 0..199], bump())\nprint(n)")), "1");
+}
+#[test]
+fn programs_with_files_modules_and_args() {
+    let dir = std::env::temp_dir().join(format!("tria_prog_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("app/lib")).unwrap();
+    let put = |n: &str, s: &str| std::fs::write(dir.join(n), s).unwrap();
+    put("outside.tria", "let secret = 1");
+    put("app/lib/store.tria", "import \"names.tria\" as names\nfn save(path, l) { write_file(path, to_json({users: l |> map(u => u + {name: names.nice(u.name)})})) }\nfn load(path) { return from_json(read_file(path)).users }");
+    put("app/lib/names.tria", "fn nice(s) { return upper(slice(s, 0, 1)) + lower(slice(s, 1, 99)) }");
+    put("app/main.tria", "import \"lib/store.tria\" as store\nlet path = args()[0]\nstore.save(path, [{name: \"оЛЕГ\", age: num(args()[1])}])\nlet u = store.load(path)[0]\nprint(u.name, u.age + 1, file_exists(path))");
+    put("app/escape.tria", "import \"../outside.tria\" as o\nprint(o.secret)");
+    put("app/calc.tria", "import \"lib/names.tria\" as n\nprint(n.nice(\"аБВ\"), args())");
+    put("app/read.tria", "print(read_file(\"main.tria\"))");
+    let tria = |a: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_tria")).args(a).current_dir(dir.join("app")).output().unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).trim().to_string())
+    };
+    assert_eq!(tria(&["run", "main.tria", "out.json", "41"]), (0, "Олег 42 true".into()));
+    assert_eq!(tria(&["check", "main.tria"]), (0, "OK".into()));
+    assert_eq!(tria(&["run", "escape.tria"]), (0, "1".into()));
+    assert_eq!(tria(&["run", "--safe", "calc.tria", "--mem", "x"]), (0, "Абв [--mem, x]".into()));
+    for f in ["escape.tria", "read.tria", "main.tria"] {
+        let (c, o) = tria(&["run", "--safe", f, "never.json", "1"]);
+        assert!(c == 1 && o.contains("--safe"), "{f}: {c} {o}");
+    }
+    assert!(!dir.join("app/never.json").exists());
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/16_app/main.tria");
+    let (c, o) = tria(&["run", "--safe", example]);
+    assert!(c == 0 && o.contains("найбільше: Київ") && o.ends_with(r#"{"cities":["Київ","Львів"],"rows":3,"total":415.5}"#), "{c} {o}");
+    let _ = std::fs::remove_dir_all(dir);
+}
 /// Запускає справжню команду `tria`.
 fn cli(name: &str, src: &str, args: &[&str]) -> (i32, String) {
     let f = std::env::temp_dir().join(format!("tria_cli_{}_{}.tria", std::process::id(), name));

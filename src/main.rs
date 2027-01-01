@@ -1,12 +1,13 @@
 mod guard;
+mod host;
 
 use std::io::{BufRead, Write};
-use tria_core::{interp::Interp, parser::parse, value::Value};
+use tria_core::{interp::Interp, modules::Linker, parser::parse, value::Value};
 
 #[global_allocator]
 static METER: guard::Meter = guard::Meter;
 
-const USAGE: &str = "tria run файл.tria | tria check файл.tria | tria repl | tria version
+const USAGE: &str = "tria run файл.tria [аргументи] | tria check файл.tria | tria repl | tria version
   --safe      чужий код: без мережі та файлів, до 1024 МБ і 60 с
   --mem МБ    межа пам'яті
   --time С    межа часу в секундах";
@@ -44,16 +45,25 @@ fn real() -> i32 {
             return 1;
         }
     };
-    let load = |f: &str| std::fs::read_to_string(f).map_err(|e| format!("{}: {}", f, e)).and_then(|s| parse(&s));
+    let load = |f: &str| {
+        let prog = std::fs::read_to_string(f).map_err(|e| format!("{}: {}", f, e)).and_then(|s| parse(&s))?;
+        let files = host::Files::new(Some(f), safe);
+        Linker::default().link(&prog, None, &mut |from, p| files.load(from, p))
+    };
+    let start = |args: &[&str]| {
+        let mut i = new_interp(safe);
+        i.host = Some(Box::new(host::System { files: !safe, args: args.iter().map(|s| s.to_string()).collect() }));
+        i
+    };
     let r = match a.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
         ["version"] => {
             println!("TRIA {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         ["check", f] => load(f).map(|_| println!("OK")),
-        ["run", f] => load(f).and_then(|p| new_interp(safe).run(&p).map(|_| ())),
+        ["run", f, ref rest @ ..] => load(f).and_then(|p| start(rest).run(&p).map(|_| ())),
         [] | ["repl"] => {
-            repl(safe);
+            repl(start(&[]), host::Files::new(None, safe));
             Ok(())
         }
         _ => Err(USAGE.into()),
@@ -67,11 +77,15 @@ fn real() -> i32 {
     }
 }
 
-/// Відділяє прапорці від команди й одразу вмикає межі.
+/// Відділяє прапорці від команди й одразу вмикає межі. Усе після файла належить програмі.
 fn options(args: impl Iterator<Item = String>) -> Result<(Vec<String>, bool), String> {
     let (mut rest, mut safe, mut mem, mut time) = (vec![], false, None, None);
     let mut args = args;
     while let Some(a) = args.next() {
+        if rest.len() >= 2 && rest[0] == "run" {
+            rest.push(a);
+            continue;
+        }
         let slot = match a.as_str() {
             "--safe" => {
                 safe = true;
@@ -97,9 +111,9 @@ fn options(args: impl Iterator<Item = String>) -> Result<(Vec<String>, bool), St
     Ok((rest, safe))
 }
 
-fn repl(safe: bool) {
+fn repl(mut it: Interp, files: host::Files) {
     println!("TRIA {} (порожній рядок завершує блок, Ctrl+C: вихід)", env!("CARGO_PKG_VERSION"));
-    let (mut it, mut buf) = (new_interp(safe), String::new());
+    let (mut links, mut buf) = (Linker::default(), String::new());
     print!("> ");
     let _ = std::io::stdout().flush();
     for l in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -107,7 +121,8 @@ fn repl(safe: bool) {
         buf.push('\n');
         let open = buf.matches('{').count() > buf.matches('}').count();
         if !open || l.trim().is_empty() {
-            match parse(&buf).and_then(|p| it.run(&p)) {
+            let prog = parse(&buf).and_then(|p| links.link(&p, None, &mut |from, p| files.load(from, p)));
+            match prog.and_then(|p| it.run(&p)) {
                 Ok(Some(v)) if v != Value::Nil => println!("{}", v),
                 Ok(_) => {}
                 Err(e) => eprintln!("{}", e),

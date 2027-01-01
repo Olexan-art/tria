@@ -13,3 +13,11 @@ pub trait Plugin {
     /// Виміри @time, @from, @via.
     fn dim(&self, name: &str, dim: &str) -> Option<Value>;
 }
+
+/// Функції, які ядро не виконує само: вони виходять за межі мови.
+pub const HOST_FNS: &[&str] = &["read_file", "write_file", "file_exists", "read_line", "args"];
+
+/// Доступ до файлів, вводу й аргументів. Ядро саме його не має: хоста підключає команда `tria`.
+pub trait Host {
+    fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String>;
+}
