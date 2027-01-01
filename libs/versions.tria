@@ -1,0 +1,63 @@
+# Ядро бібліотеки sync: канонічні числа (src/enc.ts) і вектори версій (src/vector.ts).
+# Вектор версій є словником {учасник: лічильник}.
+
+# Найкоротший запис LEB128
+fn put_uint(out, v) {
+  if v < 0 or v > 9007199254740991 { fail("bad_uint") }
+  while v >= 128 {
+    out = push(out, bor(band(v, 127), 128))
+    v = shr(v, 7)
+  }
+  return push(out, v)
+}
+fn put_bytes(out, b) {
+  out = put_uint(out, len(b))
+  out = out + b
+  return out
+}
+
+# Читає число від місця `at`: [значення, нове місце]. Другий запис того самого числа є помилкою.
+fn get_uint(b, at) {
+  let v = 0
+  for k in range(0, 9) {
+    if at + k >= len(b) { fail("truncated") }
+    if k == 8 { fail("bad_uint") }
+    let x = b[at + k]
+    v = bor(v, shl(band(x, 127), 7 * k))
+    if x < 128 {
+      if x == 0 and k > 0 { fail("bad_uint") }
+      if v > 9007199254740991 { fail("bad_uint") }
+      return [v, at + k + 1]
+    }
+  }
+}
+fn get_bytes(b, at) {
+  let n = get_uint(b, at)
+  if n[0] > len(b) - n[1] { fail("truncated") }
+  return [slice(b, n[1], n[1] + n[0]), n[1] + n[0]]
+}
+
+# "before": b включає a; "concurrent": зміни сталися незалежно
+fn compare(a, b) {
+  let less = false
+  let more = false
+  for k in a {
+    let y = get(b, k, 0)
+    if a[k] > y { more = true }
+    if a[k] < y { less = true }
+  }
+  for k in b {
+    if b[k] > 0 and not has(a, k) { less = true }
+  }
+  if less and more { return "concurrent" }
+  if less { return "before" }
+  if more { return "after" }
+  return "equal"
+}
+fn merge(a, b) {
+  for k in b {
+    if b[k] > get(a, k, 0 - 1) { a[k] = b[k] }
+  }
+  return a
+}
+fn bump(a, actor, counter) { return merge(a, {(actor): counter}) }

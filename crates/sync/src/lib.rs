@@ -1,6 +1,6 @@
 //! Плагін синхронізації TRIA: спільний стан без сервера через будь-який канал.
 pub mod channel;
-pub mod sha256;
+pub use tria_core::sha256;
 pub mod wire;
 
 use channel::{Channel, Light, Sound, Udp};

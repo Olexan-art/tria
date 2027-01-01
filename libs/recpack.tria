@@ -1,0 +1,300 @@
+# Таблиці RPT1 (src/table.ts) і поділ файлів за вмістом FastCDC (src/archive.ts) із бібліотеки recpack.
+# Файл, записаний тут, читає recpack для Node. Стиснення zstd у TRIA немає: стовпці лежать у справжніх
+# кадрах zstd без стиснення. Тому файл більший, а таблиці, стиснені в Node, звідси не читаються.
+
+let magic = bytes("RPT1")
+let big = 4503599627370496
+
+fn put_uint(out, v) {
+  while v >= 128 {
+    out = push(out, bor(band(v, 127), 128))
+    v = shr(v, 7)
+  }
+  return push(out, v)
+}
+fn put_int(out, v) { return put_uint(out, if v < 0 { -2 * v - 1 } else { 2 * v }) }
+fn put_text(out, s) {
+  let b = bytes(s)
+  out = put_uint(out, len(b))
+  out = out + b
+  return out
+}
+fn put_bits(out, l) {
+  let x = 0
+  let k = 0
+  for v in l {
+    if v { x = bor(x, shl(1, k)) }
+    k = k + 1
+    if k == 8 {
+      out = push(out, x)
+      x = 0
+      k = 0
+    }
+  }
+  if k > 0 { out = push(out, x) }
+  return out
+}
+
+# Кадр zstd із нестиснених блоків (RFC 8878)
+fn frame(b) {
+  let out = bytes([0x28, 0xb5, 0x2f, 0xfd, 0xa0]) + int_bytes(len(b), 4)
+  let at = 0
+  while true {
+    let n = min([len(b) - at, 131072])
+    let last = if at + n == len(b) { 1 } else { 0 }
+    out = out + int_bytes(n * 8 + last, 3)
+    out = out + slice(b, at, at + n)
+    at = at + n
+    if last == 1 { return out }
+  }
+}
+fn unframe(f) {
+  if len(f) < 12 or read_int(f, 0, 4) != 0xfd2fb528 or f[4] != 0xa0 { fail("стовпець стиснено: прочитайте його в Node") }
+  let out = bytes(0)
+  let at = 9
+  while true {
+    let h = read_int(f, at, 3)
+    if band(shr(h, 1), 3) != 0 { fail("стовпець стиснено: прочитайте його в Node") }
+    let n = shr(h, 3)
+    if at + 3 + n > len(f) { fail("файл обрізано") }
+    out = out + slice(f, at + 3, at + 3 + n)
+    at = at + 3 + n
+    if band(h, 1) == 1 { return out }
+  }
+}
+
+# Скільки знаків після коми досить, щоб записати всі числа цілими (0..6), або -1
+fn scale_of(l) {
+  let f = 1
+  for s in range(0, 7) {
+    let ok = true
+    for x in l {
+      let n = round(x * f)
+      if abs(n) > big or n / f != x {
+        ok = false
+        break
+      }
+    }
+    if ok { return s }
+    f = f * 10
+  }
+  return -1
+}
+fn power(s) {
+  let f = 1
+  for i in range(0, s) { f = f * 10 }
+  return f
+}
+
+fn put_strings(l) {
+  let index = {}
+  let words = bytes(0)
+  let refs = bytes(0)
+  let n = 0
+  let last = 0
+  for x in l {
+    let k = get(index, x, -1)
+    if k < 0 {
+      k = n
+      index[x] = n
+      words = put_text(words, x)
+      n = n + 1
+    }
+    refs = put_int(refs, k - last)
+    last = k
+  }
+  if n * 2 < len(l) { return [put_uint(bytes(0), n) + words + refs, {kind: "str", dict: 1}] }
+  let out = bytes(0)
+  for x in l { out = put_text(out, x) }
+  return [out, {kind: "str"}]
+}
+fn put_numbers(l, delta) {
+  let s = scale_of(l)
+  let out = bytes(0)
+  if s < 0 {
+    for x in l { out = out + f64_bytes(x) }
+    return [out, {kind: "f64"}]
+  }
+  let f = power(s)
+  let last = 0
+  for x in l {
+    let n = round(x * f)
+    if delta and abs(n - last) > big { return put_numbers(l, false) }
+    out = put_int(out, if delta { n - last } else { n })
+    last = n
+  }
+  let m = if s > 0 { {kind: "dec", scale: s} } else { {kind: "int"} }
+  return [out, if delta { m + {delta: 1} } else { m }]
+}
+fn put_column(l, delta) {
+  let rest = l |> filter(x => x != nil)
+  let head = bytes(0)
+  let m = {}
+  if len(rest) < len(l) {
+    head = put_bits(head, l |> map(x => x != nil))
+    m = {nulls: 1}
+  }
+  let t = if len(rest) > 0 { type(rest[0]) } else { "int" }
+  let c = if t == "bool" { [put_bits(bytes(0), rest), {kind: "bool"}] } else { if t == "text" { put_strings(rest) } else { put_numbers(rest, delta) } }
+  return [head + c[0], m + c[1]]
+}
+
+# cols: [[назва, значення], ...]; delta: назви стовпців, які пишуться різницями
+fn pack_table(cols, delta) {
+  let rows = if len(cols) > 0 { len(cols[0][1]) } else { 0 }
+  let metas = []
+  let bodies = bytes(0)
+  for c in cols {
+    if len(c[1]) != rows { fail("стовпець " + c[0] + ": інша кількість рядків") }
+    let r = put_column(c[1], contains(delta, c[0]))
+    metas = push(metas, r[1] + {name: c[0]})
+    let f = frame(r[0])
+    bodies = put_uint(bodies, len(f))
+    bodies = bodies + f
+  }
+  let head = bytes(to_json({rows: rows, cols: metas}))
+  return put_uint(magic, len(head)) + head + bodies
+}
+
+# ---------- читання: [значення, нове місце] ----------
+fn get_uint(b, at) {
+  let v = 0
+  let k = 0
+  while true {
+    let x = b[at]
+    at = at + 1
+    v = bor(v, shl(band(x, 127), k))
+    if x < 128 { return [v, at] }
+    k = k + 7
+    if k > 56 { fail("задовге число") }
+  }
+}
+fn get_bits(b, at, n) { return range(0, n) |> map(i => band(shr(b[at + shr(i, 3)], band(i, 7)), 1) == 1) }
+fn get_ints(b, at, n, delta) {
+  let out = []
+  let last = 0
+  for i in range(0, n) {
+    # get_uint на місці: це найгарячіший цикл читання
+    let x = b[at]
+    at = at + 1
+    let v = band(x, 127)
+    let k = 7
+    while x >= 128 {
+      x = b[at]
+      at = at + 1
+      v = bor(v, shl(band(x, 127), k))
+      k = k + 7
+    }
+    v = if band(v, 1) == 1 { -1 - shr(v, 1) } else { shr(v, 1) }
+    if delta { v = v + last }
+    last = v
+    out = push(out, v)
+  }
+  return [out, at]
+}
+fn get_texts(b, at, n) {
+  let out = []
+  for i in range(0, n) {
+    let l = get_uint(b, at)
+    let s = utf8(slice(b, l[1], l[1] + l[0]))
+    if s == nil { fail("поганий текст") }
+    out = push(out, s)
+    at = l[1] + l[0]
+  }
+  return [out, at]
+}
+fn get_column(b, c, rows) {
+  let at = 0
+  let n = rows
+  let here = []
+  if has(c, "nulls") {
+    here = get_bits(b, 0, rows)
+    n = count(here)
+    at = div(rows + 7, 8)
+  }
+  let v = []
+  if c.kind == "str" {
+    if has(c, "dict") {
+      let d = get_uint(b, at)
+      let words = get_texts(b, d[1], d[0])
+      let refs = get_ints(b, words[1], n, true)[0]
+      let w = words[0]
+      v = refs |> map(k => w[k])
+    } else { v = get_texts(b, at, n)[0] }
+  }
+  if c.kind == "bool" { v = get_bits(b, at, n) }
+  if c.kind == "f64" { v = range(0, n) |> map(k => read_f64(b, at + k * 8)) }
+  if c.kind == "int" or c.kind == "dec" {
+    v = get_ints(b, at, n, has(c, "delta"))[0]
+    if c.kind == "dec" {
+      let f = power(c.scale)
+      v = v |> map(x => x / f)
+    }
+  }
+  if not has(c, "nulls") { return v }
+  let out = []
+  let k = 0
+  for x in here {
+    out = push(out, if x { v[k] } else { nil })
+    if x { k = k + 1 }
+  }
+  return out
+}
+fn unpack_table(b) {
+  if slice(b, 0, 4) != magic { fail("це не таблиця") }
+  let h = get_uint(b, 4)
+  let m = from_json(utf8(slice(b, h[1], h[1] + h[0])))
+  let at = h[1] + h[0]
+  let out = []
+  for c in m.cols {
+    let l = get_uint(b, at)
+    let body = unframe(slice(b, l[1], l[1] + l[0]))
+    out = push(out, [c.name, get_column(body, c, m.rows)])
+    at = l[1] + l[0]
+  }
+  return out
+}
+
+# ---------- FastCDC ----------
+fn gears() {
+  let g = []
+  let x = 0x9e3779b9
+  for i in range(0, 256) {
+    x = band(bxor(x, shl(x, 13)), 0xffffffff)
+    x = bxor(x, shr(x, 17))
+    x = band(bxor(x, shl(x, 5)), 0xffffffff)
+    g = push(g, x)
+  }
+  return g
+}
+let gear = gears()
+fn top_bits(k) { return shl(shl(1, k) - 1, 32 - k) }
+
+# Місця розрізів файла; avg має бути степенем двійки
+fn cuts(b, avg) {
+  let bits = 0
+  while shl(1, bits) < avg { bits = bits + 1 }
+  let hard = top_bits(bits + 2)
+  let easy = top_bits(max([1, bits - 2]))
+  let low = max([1024, div(avg, 4)])
+  let g = gear
+  let size = len(b)
+  let out = []
+  let at = 0
+  while at < size {
+    let end = min([size, at + avg * 4])
+    let mid = min([end, at + avg])
+    let i = min([end, at + low])
+    let h = 0
+    let mask = hard
+    while i < end {
+      if i == mid { mask = easy }
+      h = band(shl(h, 1) + g[b[i]], 0xffffffff)
+      i = i + 1
+      if band(h, mask) == 0 { break }
+    }
+    out = push(out, i)
+    at = i
+  }
+  return out
+}

@@ -2,6 +2,7 @@
 //! мають давати точно те саме, що й звичайний, разом із текстом помилок.
 //! Довший прогін: `TRIA_RANDOM=20000 cargo test --release --test random`.
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tria_core::{interp::Interp, parser::parse};
 
 /// Стан генератора: випадкове число та скільки чого вже оголошено.
@@ -13,10 +14,11 @@ impl G {
     fn e(&mut self, d: usize, v: &[String]) -> String {
         if d == 0 || self.r(6) == 0 {
             return match self.r(9) { 0..=4 => self.var(v), 5 => self.pick(&["0", "1", "2", "3", "7", "-1", "100"]), 6 => self.pick(&["0.5", "2.0", "1.25", "-3.5"]),
-                7 => self.pick(&["true", "false", "nil", "\"a\"", "\"їж\"", "9223372036854775807"]), _ => self.pick(&["[1, 2, 3]", "{a: 1, b: [2, 5]}", "[]", "?{1: 1, 3: 1}"]) };
+                7 => self.pick(&["true", "false", "nil", "\"a\"", "\"їж\"", "9223372036854775807"]), _ => self.pick(&["[1, 2, 3]", "{a: 1, b: [2, 5]}", "[]", "?{1: 1, 3: 1}", "bytes([7, 0xff, 32])", "bytes(\"їж a\")"]) };
         }
         let d = d - 1;
         match self.r(if self.rule { 20 } else { 17 }) {
+            0 if self.r(2) == 0 => { let f = self.pick(&["band", "bor", "bxor", "shl", "shr", "rotl32", "find", "contains", "push"]); format!("{}({}, {})", f, self.e(d, v), self.e(d, v)) }
             0..=4 => { let o = self.pick(&["+", "-", "*", "/", "%", "+", "-"]); format!("({} {} {})", self.e(d, v), o, self.e(d, v)) }
             5 | 6 => format!("(if {} {{ {} }} else {{ {} }})", self.c(d, v), self.e(d, v), self.e(d, v)),
             7 => self.c(d, v),
@@ -27,7 +29,7 @@ impl G {
             12 | 13 => { self.arrows += 1; let n = if self.r(3) == 0 { "x".into() } else { format!("w{}", self.arrows) }; let src = if self.r(3) == 0 { self.e(d, v) } else { self.pick(&["range(0, 5)", "[3, 1, 2]", "range(-2, 6)"]) };
                 let mut w = v.to_vec(); w.push(n.clone()); w.push(n.clone());
                 match self.r(4) { 0 => format!("({} |> filter({} => {}))", src, n, self.c(d, &w)), 1 => format!("({} |> sort({} => {}))", src, n, self.e(d, &w)), _ => format!("({} |> map({} => {}))", src, n, self.e(d, &w)) } }
-            14 => { let f = self.pick(&["len", "sum", "max", "min", "text", "type", "abs", "floor", "keys", "sort", "to_json", "count", "avg", "expect", "num"]); format!("{}({})", f, self.e(d, v)) }
+            14 => { let f = self.pick(&["len", "sum", "max", "min", "text", "type", "abs", "floor", "keys", "sort", "to_json", "count", "avg", "expect", "num", "bytes", "hex", "utf8", "utf8_lossy", "sha256", "split", "lower"]); format!("{}({})", f, self.e(d, v)) }
             15 => { let n = if self.r(2) == 0 { "" } else { "er " }; let mut w = v.to_vec(); if n == "er " { w.push("er".into()) } format!("(try {{ {} }} else {}{{ {} }})", self.e(d, v), n, self.e(d, &w)) }
             16 if self.fns > 0 => { let f = self.r(self.fns); format!("f{}({}, {})", f, self.e(d, v), self.e(d, v)) }
             17 if self.cells > 0 => { let c = self.r(self.cells); format!("c{}[x: x {} {}]", c, self.pick(&["+", "-"]), self.r(3)) }
@@ -81,15 +83,118 @@ impl G {
     }
 }
 
+/// Числові цикли: змінні з певними типами, щоб більшість програм доходила до кінця.
+struct N {
+    g: G,
+    o: String,
+    /// Ім'я та тип: i, f, b (bool), y (bytes), l (список int), m (список float).
+    vars: Vec<(String, char)>,
+    depth: usize,
+    made: usize,
+}
+impl N {
+    fn var(&mut self, t: char) -> Option<String> {
+        let l: Vec<String> = self.vars.iter().filter(|v| v.1 == t).map(|v| v.0.clone()).collect();
+        if l.is_empty() { None } else { Some(self.g.var(&l)) }
+    }
+    fn e(&mut self, t: char, d: usize) -> String {
+        if d == 0 || self.g.r(5) == 0 {
+            if self.g.r(4) > 0 {
+                if let Some(v) = self.var(t) {
+                    return v;
+                }
+            }
+            return self.g.pick(match t {
+                'i' => &["0", "1", "2", "3", "7", "-5", "255", "0xffff"],
+                'f' => &["0.5", "2.0", "-1.25", "1000.1", "0.0"],
+                'b' => &["true", "false"],
+                'y' => &["bytes(3)", "bytes([1, 200, 7])"],
+                'l' => &["[1, 2, 3]", "[]", "range(0, 9)"],
+                _ => &["[0.5, 1.5]", "[2.0]"],
+            });
+        }
+        let d = d - 1;
+        match (t, self.g.r(12)) {
+            ('i', 0..=3) => format!("({} {} {})", self.e('i', d), self.g.pick(&["+", "-", "*", "%", "+"]), self.e('i', d)),
+            ('i', 4 | 5) => format!("{}({}, {})", self.g.pick(&["band", "bor", "bxor", "div"]), self.e('i', d), self.e('i', d)),
+            ('i', 6) => format!("{}({}, band({}, 31))", self.g.pick(&["shl", "shr", "rotl32"]), self.e('i', d), self.e('i', d)),
+            ('i', 7) => { let c = self.g.pick(&["y", "l"]).remove(0); let l = self.e(c, 0); format!("{}[band({}, {})]", l.replace("bytes(3)", "g3"), self.e('i', d), self.g.pick(&["1", "1", "3"])).replace("[]", "g2") }
+            ('i', 8) => format!("{}({})", self.g.pick(&["floor", "round"]), self.e('f', d)),
+            ('i', 9) => { let c = self.g.pick(&["y", "l", "m"]).remove(0); format!("len({})", self.e(c, 0)) }
+            ('i', 10) => format!("{}([{}, {}])", self.g.pick(&["min", "max"]), self.e('i', d), self.e('i', d)),
+            ('f', 0..=5) => { let t = self.g.pick(&["i", "f", "f"]).remove(0); format!("({} {} {})", self.e(t, d), self.g.pick(&["+", "-", "*", "/", "%"]), self.e('f', d)) }
+            ('f', 6) => format!("({} / {})", self.e('i', d), self.e('i', d)),
+            ('f', 7) => format!("{}({})", self.g.pick(&["sin", "cos", "abs"]), self.e('f', d)),
+            ('b', 0..=5) => { let (x, y) = (self.g.pick(&["i", "i", "f"]).remove(0), self.g.pick(&["i", "i", "f"]).remove(0)); format!("({} {} {})", self.e(x, d), self.g.pick(&["<", ">", "<=", ">=", "==", "!="]), self.e(y, d)) }
+            ('b', 6 | 7) => format!("({} {} {})", self.e('b', d), self.g.pick(&["and", "or", "==", "!="]), self.e('b', d)),
+            ('b', 8) => format!("(not {})", self.e('b', d)),
+            ('i' | 'f' | 'b', _) => format!("(if {} {{ {} }} else {{ {} }})", self.e('b', d), self.e(t, d), self.e(t, d)),
+            _ => self.e(t, 0),
+        }
+    }
+    fn block(&mut self, lp: bool) {
+        let keep = self.vars.len();
+        for _ in 0..1 + self.g.r(5) {
+            let t = self.g.pick(&["i", "i", "f", "b"]).remove(0);
+            match self.g.r(13) {
+                0 | 1 => { self.made += 1; let n = format!("v{}", self.g.r(3) + self.depth * 3); let e = self.e(t, 2); self.o += &format!("let {n} = {e}\n"); self.vars.retain(|v| v.0 != n); self.vars.push((n, t)) }
+                2..=5 => if let Some(n) = self.var(t) { let e = self.e(t, 3); self.o += &format!("{n} = {e}\n") },
+                6 => { let c = self.g.pick(&["y", "l", "m"]).remove(0); if let Some(n) = self.var(c) { let e = self.e(if c == 'm' { 'f' } else { 'i' }, 1); let e = if c == 'y' { format!("band({e}, 255)") } else { e }; self.o += &format!("{n} = push({n}, {e})\n") } }
+                7 => { let c = self.g.pick(&["y", "l", "m"]).remove(0); if let Some(n) = self.var(c) { let (e, k) = (self.e(if c == 'm' { 'f' } else { 'i' }, 1), self.g.r(3)); let e = if c == 'y' { format!("band({e}, 255)") } else { e }; self.o += &format!("{n}[{k}] = {e}\n") } }
+                8 | 9 => { let c = self.e('b', 2); self.o += &format!("if {c} {{\n"); self.block(lp); if self.g.r(2) == 0 { self.o += "} else {\n"; self.block(lp) } self.o += "}\n" }
+                10 if self.depth < 2 => {
+                    self.depth += 1;
+                    let n = format!("i{}", self.depth);
+                    let keep = self.vars.clone();
+                    self.vars.retain(|v| v.0 != n);
+                    let all = self.g.r(4) == 0;
+                    let src = if all { self.g.pick(&["g2", "[3, 1, 2]", "[g0, k]"]) } else { format!("range({}, {})", self.g.r(4), self.g.r(14)) };
+                    self.o += &format!("for {n} in {src} {{\n");
+                    self.vars.push((n, 'i'));
+                    self.block(true);
+                    self.o += "}\n";
+                    self.vars = keep;
+                    self.depth -= 1;
+                }
+                11 if lp => { let (c, w) = (self.e('b', 1), if self.g.r(4) == 0 { format!("return [{}, {}]", self.e('i', 1), self.e('f', 1)) } else { "break".into() }); self.o += &format!("if {c} {{ {w} }}\n") }
+                _ => if let Some(n) = self.var('f') { let t = self.g.pick(&["i", "f"]).remove(0); let e = self.e(t, 2); self.o += &format!("{n} = {n} + {e}\n") },
+            }
+        }
+        // Зовнішні змінні, сховані внутрішніми, знову видно: простіше вважати відомими лише старі
+        self.vars.truncate(keep);
+    }
+    fn program(g: G) -> String {
+        let vars = [("a", 'i'), ("b", 'f'), ("c", 'b'), ("y", 'y'), ("l", 'l'), ("m", 'm'), ("g0", 'i'), ("g1", 'f'), ("g2", 'l'), ("g3", 'y')];
+        let mut n = N { g, o: String::new(), vars: vec![], depth: 0, made: 0 };
+        n.o += "let g0 = 13\nlet g1 = 2.5\nlet g2 = [4, 5, 6, 7]\nlet g3 = bytes([9, 8, 7, 250])\nfn f(a, b, c, y, l, m) {\nlet k = 0\nwhile k < 40 {\nk = k + 1\n";
+        n.vars = vars.iter().map(|v| (v.0.to_string(), v.1)).collect();
+        // Глобальні лише читаємо
+        n.block(true);
+        let mut s = String::new();
+        for line in n.o.lines() {
+            let writes = line.len() > 2 && line.starts_with('g') && (line.contains(" = ")) && !line.starts_with("g.");
+            s += if writes { "" } else { line };
+            s += "\n";
+        }
+        s + "}\nreturn [k, a, b, c, y, l, m]\n}\nfor q in range(0, 3) {\nprint(try { f(q, q + 0.5, q == 1, bytes([q, 2, 3, 4]), [q, 5, 6, 7], [0.5, 1.5, 2.5]) } else e { e })\n}\nprint(try { f(1, 2, true, bytes(4), [1.5, 2, 3], [1, 2, 3]) } else e { e })\n"
+    }
+}
+
 type Outcome = Result<(Vec<String>, Option<String>), String>;
 
-fn go(src: &str, slow: bool) -> Outcome {
+static HOT: AtomicUsize = AtomicUsize::new(0);
+static WHOLE: AtomicUsize = AtomicUsize::new(0);
+
+fn go(src: &str, slow: bool, warm: u32) -> Outcome {
     let p = parse(src)?;
     catch_unwind(AssertUnwindSafe(|| {
         let mut i = Interp::new();
         i.slow = slow;
+        i.warm = warm;
         i.capture = Some(vec![]);
         let e = i.run(&p).err();
+        HOT.fetch_add(i.hot_runs, Relaxed);
+        WHOLE.fetch_add(i.capture.iter().flatten().filter(|l| l.starts_with("[40, ")).count(), Relaxed);
         (i.capture.unwrap(), e)
     }))
     .map_err(|_| "паніка".into())
@@ -102,13 +207,20 @@ fn random_programs_fast_equals_slow() {
         for t in 0..4 {
             let job = move || {
                 for k in (t..total).step_by(4) {
-                    let mut g = G { s: (k + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, fns: 0, cells: 0, rule: false, arrows: 0 };
-                    let p = g.program();
-                    let (fast, slow) = (go(&p, false), go(&p, true));
-                    assert!(fast.is_ok() && fast == slow, "програма {k}:\n{p}\nшвидко:  {fast:?}\nзвичайно: {slow:?}");
+                    let g = || G { s: (k + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, fns: 0, cells: 0, rule: false, arrows: 0 };
+                    for p in [g().program(), N::program(g())] {
+                        let warm = 1 + k as u32 % 3;
+                        let (fast, slow) = (go(&p, false, warm), go(&p, true, warm));
+                        // NaN не дорівнює собі, але тут порівнюються тексти
+                        assert!(fast.is_ok() && fast == slow, "програма {k}:\n{p}\nшвидко:  {fast:?}\nзвичайно: {slow:?}");
+                    }
                 }
             };
             std::thread::Builder::new().stack_size(512 << 20).spawn_scoped(sc, job).unwrap();
         }
     });
+    // Тест мусить справді доходити до числового коду, а не лише до помилок
+    let (hot, whole) = (HOT.load(Relaxed), WHOLE.load(Relaxed));
+    println!("програм {}, числових циклів {hot}, викликів до кінця {whole}", total * 2);
+    assert!(hot as u64 > total / 4 && whole as u64 > total / 4, "{hot} {whole}");
 }

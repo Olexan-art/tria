@@ -1,0 +1,460 @@
+# Краулер одного сайту: robots.txt, sitemap.xml, розбір HTML, помилки та вага сторінок (PageRank).
+# За мотивами gllmolfar-cli. JavaScript сторінок не виконує.
+#   import "libs/crawl.tria" as crawl
+#   let r = crawl.site("https://example.com/", {max: 100})
+
+let agent = "tria"
+
+# ---------- адреси ----------
+fn split_url(u) {
+  let a = find(u, "://")
+  if a < 0 { return nil }
+  let rest = slice(u, a + 3, len(u))
+  let cut = find(rest, "/")
+  let ask = find(rest, "?")
+  if cut < 0 or (ask >= 0 and ask < cut) { cut = ask }
+  if cut < 0 { return {scheme: lower(slice(u, 0, a)), host: lower(rest), path: "/"} }
+  let path = slice(rest, cut, len(rest))
+  return {scheme: lower(slice(u, 0, a)), host: lower(slice(rest, 0, cut)), path: if slice(path, 0, 1) == "/" { path } else { "/" + path }}
+}
+fn clean_path(p) {
+  if not contains(p, "/.") { return p }
+  let ask = find(p, "?")
+  let tail = if ask < 0 { "" } else { slice(p, ask, len(p)) }
+  let parts = split(if ask < 0 { p } else { slice(p, 0, ask) }, "/")
+  let out = []
+  let k = 0
+  for x in parts {
+    k = k + 1
+    if x == ".." {
+      if len(out) > 1 { out = slice(out, 0, len(out) - 1) }
+    } else {
+      if x != "." { out = push(out, x) }
+    }
+    if k == len(parts) and (x == "." or x == "..") { out = push(out, "") }
+  }
+  return join(out, "/") + tail
+}
+# Повна адреса посилання `h` зі сторінки `b` (результат split_url); nil: не веб-адреса
+fn resolve(b, h) {
+  h = trim(h)
+  let cut = find(h, "#")
+  if cut >= 0 { h = slice(h, 0, cut) }
+  if contains(h, "&") { h = replace(h, "&amp;", "&") }
+  if contains(h, " ") { h = replace(h, " ", "%20") }
+  if h == "" { return nil }
+  if slice(h, 0, 2) == "//" { h = b.scheme + ":" + h }
+  let a = find(h, "://")
+  if a > 0 and a < 6 {
+    let u = split_url(h)
+    if u == nil or not contains(["http", "https"], u.scheme) { return nil }
+    return u.scheme + "://" + u.host + clean_path(u.path)
+  }
+  let root = b.scheme + "://" + b.host
+  let c = slice(h, 0, 1)
+  if c == "/" { return root + clean_path(h) }
+  let colon = find(h, ":")
+  let slash = find(h, "/")
+  if colon >= 0 and (slash < 0 or colon < slash) { return nil }
+  let path = split(b.path, "?")[0]
+  if c == "?" { return root + path + h }
+  let dirs = split(path, "/")
+  return root + clean_path(join(slice(dirs, 0, len(dirs) - 1), "/") + "/" + h)
+}
+fn bare(host) { return if slice(host, 0, 4) == "www." { slice(host, 4, len(host)) } else { host } }
+
+# ---------- HTML ----------
+# Де закінчується тег: знак > поза лапками. `e`: перший > після `at`
+fn tag_end(b, at, e) {
+  while true {
+    let t = slice(b, at, e)
+    let two = find(t, "\"")
+    let one = find(t, "'")
+    if two < 0 and one < 0 { return e }
+    let q = if one < 0 or (two >= 0 and two < one) { "\"" } else { "'" }
+    at = find(b, q, at + (if q == "'" { one } else { two }) + 1) + 1
+    if at == 0 { return len(b) }
+    if at > e {
+      e = find(b, ">", at)
+      if e < 0 { return len(b) }
+    }
+  }
+}
+fn attr(t, name) {
+  let key = name + "="
+  let at = find(t, key)
+  if at < 0 { at = find(lower(t), key) }
+  while at > 0 {
+    let c = t[at - 1]
+    if c <= 32 or c == 34 or c == 39 or c == 47 { break }
+    at = find(lower(t), key, at + 1)
+  }
+  if at < 1 { return nil }
+  at = at + len(name) + 1
+  if at >= len(t) { return "" }
+  let q = t[at]
+  if q == 34 or q == 39 {
+    let e = find(t, if q == 34 { "\"" } else { "'" }, at + 1)
+    return utf8_lossy(slice(t, at + 1, if e < 0 { len(t) } else { e }))
+  }
+  let e = at
+  while e < len(t) {
+    if t[e] <= 32 { break }
+    e = e + 1
+  }
+  return utf8_lossy(slice(t, at, e))
+}
+fn plain(b) {
+  let s = utf8_lossy(b)
+  if contains(s, "&") {
+    s = replace(replace(replace(s, "&lt;", "<"), "&gt;", ">"), "&quot;", "\"")
+    s = replace(replace(replace(s, "&#39;", "'"), "&nbsp;", " "), "&amp;", "&")
+  }
+  return s
+}
+fn squeeze(s) {
+  return join(split(s), " ")
+}
+
+# Усе, що потрібно знати про сторінку з її байтів
+fn parse(b, url) {
+  let base = split_url(url)
+  let home = bare(base.host)
+  let root = base.scheme + "://" + base.host + "/"
+  let p = {title: nil, description: nil, canonical: nil, noindex: false, h1: 0, lang: nil, images: 0, no_alt: 0}
+  let links = []
+  let out = 0
+  let text = bytes(0)
+  let at = 0
+  let last = 0
+  let body = false
+  while true {
+    at = find(b, "<", at)
+    if at < 0 or at + 1 >= len(b) { break }
+    let c = b[at + 1]
+    if c == 33 {
+      if body { text = text + slice(b, last, at) }
+      let e = if slice(b, at, at + 4) == bytes("<!--") { find(b, "-->", at + 4) + 2 } else { find(b, ">", at) }
+      if e < at { break }
+      at = e + 1
+      last = at
+    } else {
+      let low = bor(c, 32)
+      if (low < 97 or low > 122) and c != 47 {
+        at = at + 1
+      } else {
+        if body {
+          text = text + slice(b, last, at)
+          text = push(text, 32)
+        }
+        # Без лапок усередині кінець тегу видно одразу
+        let e = find(b, ">", at)
+        if e < 0 { break }
+        let t = slice(b, at + 1, e)
+        if contains(t, "=") and c != 47 {
+          e = tag_end(b, at + 1, e)
+          t = slice(b, at + 1, e)
+        }
+        at = e + 1
+        let k = 0
+        while k < len(t) and k < 10 {
+          if t[k] <= 32 { break }
+          k = k + 1
+        }
+        let n = lower(utf8_lossy(slice(t, 0, k)))
+        if n == "a" {
+          let h = attr(t, "href")
+          if h != nil {
+            let u = resolve(base, h)
+            if u != nil {
+              if slice(u, 0, len(root)) == root or bare(split_url(u).host) == home { links = push(links, u) } else { out = out + 1 }
+            }
+          }
+        }
+        if n == "img" {
+          p.images = p.images + 1
+          if attr(t, "alt") == nil { p.no_alt = p.no_alt + 1 }
+        }
+        if n == "h1" { p.h1 = p.h1 + 1 }
+        if n == "body" { body = true }
+        if n == "html" { p.lang = attr(t, "lang") }
+        if n == "title" and p.title == nil and not body {
+          let z = find(b, "</", at)
+          if z > 0 {
+            p.title = squeeze(plain(slice(b, at, z)))
+            at = z
+          }
+        }
+        if n == "meta" {
+          let name = attr(t, "name")
+          if name != nil {
+            name = lower(name)
+            let v = attr(t, "content")
+            if v != nil {
+              if name == "description" { p.description = squeeze(plain(bytes(v))) }
+              if name == "robots" or name == "googlebot" {
+                v = lower(v)
+                if contains(v, "noindex") or trim(v) == "none" { p.noindex = true }
+              }
+            }
+          }
+        }
+        if n == "link" {
+          let rel = attr(t, "rel")
+          let h = attr(t, "href")
+          if rel != nil and h != nil {
+            if lower(rel) == "canonical" { p.canonical = resolve(base, h) }
+          }
+        }
+        if n == "script" or n == "style" {
+          let z = find(b, "</" + utf8(slice(t, 0, k)), at)
+          if z < 0 { break }
+          at = z
+        }
+        last = at
+      }
+    }
+  }
+  p.links = links
+  p.external = out
+  p.words = len(split(utf8_lossy(text)))
+  return p
+}
+
+# ---------- robots.txt ----------
+fn rules(text) {
+  let all = []
+  let mine = []
+  let who = []
+  let open = false
+  let maps = []
+  let named = false
+  for l in split(replace(text, "\r", ""), "\n") {
+    let c = find(l, ":")
+    if c > 0 {
+      let k = lower(trim(slice(l, 0, c)))
+      let v = trim(split(slice(l, c + 1, len(l)), "#")[0])
+      if k == "user-agent" {
+        if not open { who = [] }
+        who = push(who, lower(v))
+        open = true
+        if lower(v) == agent { named = true }
+      }
+      if k == "allow" or k == "disallow" {
+        open = false
+        if v != "" {
+          if contains(who, "*") { all = push(all, [k == "allow", v]) }
+          if contains(who, agent) { mine = push(mine, [k == "allow", v]) }
+        }
+      }
+      if k == "sitemap" { maps = push(maps, v) }
+    }
+  }
+  return {rules: if named { mine } else { all }, maps: maps}
+}
+# Чи підходить шлях під правило зі знаками * і $
+fn fits(rule, path) {
+  let end = slice(rule, len(rule) - 1, len(rule)) == "$"
+  let parts = split(if end { slice(rule, 0, len(rule) - 1) } else { rule }, "*")
+  let first = parts[0]
+  if slice(path, 0, len(first)) != first { return false }
+  let at = len(first)
+  for k in range(1, len(parts)) {
+    let p = parts[k]
+    if k == len(parts) - 1 and end {
+      let from = len(path) - len(p)
+      return from >= at and slice(path, from, len(path)) == p
+    }
+    let hit = find(path, p, at)
+    if hit < 0 { return false }
+    at = hit + len(p)
+  }
+  return not end or at == len(path)
+}
+# Виграє найдовше правило, за рівної довжини дозвіл
+fn allowed(rs, path) {
+  let best = -1
+  let ok = true
+  for r in rs {
+    let n = len(r[1])
+    if n > best or (n == best and r[0]) {
+      if fits(r[1], path) {
+        best = n
+        ok = r[0]
+      }
+    }
+  }
+  return ok
+}
+fn locs(b) {
+  let out = []
+  let at = find(b, "<loc>")
+  while at >= 0 {
+    let e = find(b, "<", at + 5)
+    if e < 0 { break }
+    out = push(out, trim(plain(slice(b, at + 5, e))))
+    at = find(b, "<loc>", e)
+  }
+  return out
+}
+
+# ---------- обхід ----------
+fn page(r, depth) {
+  let p = {url: r.url, status: r.status, ms: r.ms, error: r.error, depth: depth, links: [], title: nil, to: nil}
+  if r.status >= 300 and r.status < 400 {
+    let to = resolve(split_url(r.url), get(r.headers, "location", ""))
+    return p + {to: to}
+  }
+  if r.status != 200 or not contains(lower(get(r.headers, "content-type", "text/html")), "html") { return p }
+  let h = parse(r.body, r.url)
+  if contains(lower(get(r.headers, "x-robots-tag", "")), "noindex") { h.noindex = true }
+  return p + h + {html: true}
+}
+# Нові адреси з готових сторінок: [побачені, черга]
+fn fresh(seen, queue, pages, home, rs, deep) {
+  let shut = 0
+  for p in pages {
+    let d = p.depth + 1
+    for u in if p.to == nil { p.links } else { [p.to] } {
+      if not has(seen, u) {
+        let x = split_url(u)
+        if bare(x.host) == home {
+          if not allowed(rs, x.path) { shut = shut + 1 }
+          seen[u] = d
+          if allowed(rs, x.path) and d <= deep { queue = push(queue, u) }
+        }
+      }
+    }
+  }
+  return [seen, queue, shut]
+}
+
+# o: max (сторінок), at_once (запитів разом), pace (запитів на секунду, 0: без меж), depth, sitemap
+fn site(start, o) {
+  let max_pages = get(o, "max", 500)
+  let at_once = get(o, "at_once", 4)
+  let pace = get(o, "pace", 5)
+  let deep = get(o, "depth", 50)
+  let b = split_url(start)
+  if b == nil { fail("потрібна повна адреса, наприклад https://example.com/") }
+  let home = bare(b.host)
+  let root = b.scheme + "://" + b.host
+  let robots = fetch(root + "/robots.txt")
+  let rs = if robots.status == 200 { rules(utf8_lossy(robots.body)) } else { {rules: [], maps: []} }
+  let first = resolve(b, start)
+  let queue = [first]
+  let seen = {(first): 0}
+  let shut = 0
+  if get(o, "sitemap", true) {
+    let maps = if len(rs.maps) > 0 { rs.maps } else { [root + "/sitemap.xml"] }
+    let k = 0
+    while k < len(maps) and k < 50 {
+      let m = fetch(maps[k])
+      if m.status == 200 {
+        let l = locs(m.body)
+        if contains(m.body, "<sitemapindex") { maps = maps + l } else {
+          let f = fresh(seen, queue, [{depth: 0, to: nil, links: l |> map(u => resolve(b, u)) |> filter(u => u != nil)}], home, rs.rules, deep)
+          seen = f[0]
+          queue = f[1]
+          shut = shut + f[2]
+        }
+      }
+      k = k + 1
+    }
+  }
+  if not allowed(rs.rules, split_url(first).path) { fail("robots.txt закриває цю адресу") }
+  let pages = []
+  let at = 0
+  let begin = now_ms()
+  while at < len(queue) and len(pages) < max_pages {
+    let many = min([len(queue) - at, max_pages - len(pages), if pace > 0 { at_once } else { at_once * 8 }])
+    let wave = slice(queue, at, at + many)
+    at = at + many
+    let got = fetch_all(wave, at_once)
+    let done = got |> map(r => page(r, seen[r.url]))
+    pages = pages + done
+    let f = fresh(seen, queue, done, home, rs.rules, deep)
+    seen = f[0]
+    queue = f[1]
+    shut = shut + f[2]
+    if pace > 0 {
+      let wait = len(pages) / pace - (now_ms() - begin) / 1000
+      if wait > 0 { sleep(wait) }
+    }
+  }
+  return {start: first, pages: weigh(pages), left: len(queue) - at, shut: shut, seconds: (now_ms() - begin) / 1000}
+}
+
+# ---------- вага сторінок ----------
+fn weigh(pages) {
+  let index = {}
+  let n = 0
+  for p in pages {
+    index[p.url] = n
+    n = n + 1
+  }
+  # Посилання всіх сторінок підряд; start[i] .. start[i + 1]: посилання сторінки i
+  let to = []
+  let start = [0]
+  let links_in = pages |> map(p => 0)
+  for p in pages {
+    let mine = {}
+    for u in if p.to == nil { p.links } else { [p.to] } {
+      let k = get(index, u, -1)
+      if k >= 0 and not has(mine, u) {
+        mine[u] = 1
+        to = push(to, k)
+        links_in[k] = links_in[k] + 1
+      }
+    }
+    start = push(start, len(to))
+  }
+  let w = ranks(to, start, n)
+  return range(0, n) |> map(i => pages[i] + {rank: w[i], links_in: links_in[i]})
+}
+fn ranks(to, start, n) {
+  let w = range(0, n) |> map(i => 1 / n)
+  for round_no in range(0, 30) {
+    let next = range(0, n) |> map(i => 0.0)
+    let lost = 0.0
+    for i in range(0, n) {
+      let a = start[i]
+      let z = start[i + 1]
+      if a == z { lost = lost + w[i] } else {
+        let give = w[i] / (z - a)
+        for k in range(a, z) { next[to[k]] = next[to[k]] + give }
+      }
+    }
+    let same = (0.15 + 0.85 * lost) / n
+    for i in range(0, n) { next[i] = next[i] * 0.85 + same }
+    w = next
+  }
+  return w
+}
+
+# ---------- що не так ----------
+fn repeated(pages, key) {
+  let n = {}
+  for p in pages {
+    if get(p, key, nil) != nil { n[p[key]] = get(n, p[key], 0) + 1 }
+  }
+  return pages |> filter(p => get(p, key, nil) != nil) |> filter(p => n[p[key]] > 1)
+}
+fn problems(pages) {
+  let html = pages |> filter(p => has(p, "html"))
+  let open = html |> filter(p => not p.noindex)
+  let broken = urls_of(pages |> filter(p => p.status >= 400 or p.status == 0))
+  return {
+    broken: broken,
+    redirects: urls_of(pages |> filter(p => p.to != nil)),
+    noindex: urls_of(html |> filter(p => p.noindex)),
+    no_title: urls_of(open |> filter(p => p.title == nil or p.title == "")),
+    same_title: urls_of(repeated(open, "title")),
+    no_description: urls_of(open |> filter(p => p.description == nil or p.description == "")),
+    no_h1: urls_of(open |> filter(p => p.h1 == 0)),
+    many_h1: urls_of(open |> filter(p => p.h1 > 1)),
+    thin: urls_of(open |> filter(p => p.words < 50)),
+    slow: urls_of(pages |> filter(p => p.ms > 1000))
+  }
+}
+fn urls_of(l) { return l |> map(p => p.url) }

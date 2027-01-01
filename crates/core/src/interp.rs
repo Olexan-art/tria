@@ -1,4 +1,5 @@
-//! Виконавець TRIA v0.12.
+//! Виконавець TRIA v0.13.
+use crate::bytes::byte;
 use crate::codec::enc;
 use crate::fast::{self, Region};
 use crate::json;
@@ -100,11 +101,15 @@ pub struct Interp {
     pub(crate) sp: SpaceState,
     /// Вимикає швидкий рушій (для звірки результатів у тестах).
     pub slow: bool,
+    /// Скільки кроків цикл робить звичайним чином, перш ніж його варто перекладати (`num.rs`).
+    pub warm: u32,
+    /// Скільки циклів доробив числовий код.
+    pub hot_runs: usize,
     /// Скільки областей порахував швидкий рушій.
     pub fast_runs: usize,
     /// Some: це помічник, що рахує частину стрілки. Йому заборонено будь-які зміни назовні,
     /// а прапорець каже зупинитися, бо інший помічник уже натрапив на таку зміну чи помилку.
-    abort: Option<Arc<AtomicBool>>,
+    pub(crate) abort: Option<Arc<AtomicBool>>,
     /// Більше 0: правило рахується пакетом, і помилка може зникнути під час поточкового рахунку.
     batching: usize,
     /// Скільки разів стрілка розійшлася по ядрах.
@@ -164,6 +169,8 @@ impl Interp {
             depth: 0,
             sp: SpaceState::default(),
             slow: false,
+            warm: 32,
+            hot_runs: 0,
             fast_runs: 0,
             abort: None,
             batching: 0,
@@ -761,13 +768,20 @@ impl Interp {
     fn push_in_place(&mut self, n: &str, e: &Expr) -> R<bool> {
         let Expr::Call(f, a) = e else { return Ok(false) };
         let [Expr::Var(m), v] = a.as_slice() else { return Ok(false) };
-        if f != "push" || m != n || self.fns.contains_key("push") || !matches!(self.peek_var(n), Some((Value::List(_), true))) {
+        if f != "push" || m != n || self.fns.contains_key("push") || !matches!(self.peek_var(n), Some((Value::List(_) | Value::Bytes(_), true))) {
             return Ok(false);
         }
         let v = self.eval(v)?;
         let scopes = self.frames.last_mut().unwrap().iter_mut().rev();
         let slot = scopes.flat_map(|s| s.iter_mut().rev()).find(|(k, _)| **k == *n);
-        let Some((_, Value::List(l))) = slot else { return Ok(false) };
+        let l = match slot {
+            Some((_, Value::List(l))) => l,
+            Some((_, Value::Bytes(b))) => {
+                Arc::make_mut(b).push(byte(&v)?);
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
         if v.depth() >= MAX_DEPTH {
             return Err(format!("списки вкладені глибше ніж на {} рівнів", MAX_DEPTH));
         }
@@ -1158,7 +1172,7 @@ impl Interp {
         }
         if HOST_FNS.contains(&n) {
             self.pure(&format!("викликати {}()", n))?;
-            let host = self.host.as_mut().ok_or(format!("{}(): немає доступу до файлів і вводу", n))?;
+            let host = self.host.as_mut().ok_or(format!("{}(): немає доступу до файлів, вводу й мережі", n))?;
             return host.call(n, &a);
         }
         Ok(match (n, a.as_slice()) {
@@ -1186,6 +1200,15 @@ impl Interp {
             ("len", [Value::List(l)]) => Value::Int(l.len() as i64),
             ("len", [Value::Str(s)]) => Value::Int(s.chars().count() as i64),
             ("len", [Value::Quant(b)]) => Value::Int(qlen(b)? as i64),
+            ("len", [Value::Bytes(b)]) => Value::Int(b.len() as i64),
+            ("push", [Value::Bytes(b), v]) => {
+                let mut b = b.clone();
+                Arc::make_mut(&mut b).push(byte(v)?);
+                Value::Bytes(b)
+            }
+            ("contains", [Value::Bytes(_), Value::Bytes(_) | Value::Str(_)]) => {
+                Value::Bool(self.call("find", a)? != Value::Int(-1))
+            }
             ("size", [v]) => Value::Int(bytes_of(v).len() as i64),
             ("push", [Value::List(l), v]) => {
                 let mut l = l.clone();
@@ -1239,11 +1262,14 @@ impl Interp {
                 Value::Str(s)
             }
             ("from_json", [Value::Str(s)]) => json::read(s)?,
+            ("split", [Value::Str(s)]) => Value::list(s.split_whitespace().map(|p| Value::Str(p.into())).collect()),
             ("split", [Value::Str(s), Value::Str(by)]) if !by.is_empty() => {
                 Value::list(s.split(by.as_str()).map(|p| Value::Str(p.into())).collect())
             }
             ("trim", [Value::Str(s)]) => Value::Str(s.trim().into()),
             ("upper", [Value::Str(s)]) => Value::Str(s.to_uppercase()),
+            ("upper", [Value::Bytes(b)]) => Value::Bytes(Arc::new(b.to_ascii_uppercase())),
+            ("lower", [Value::Bytes(b)]) => Value::Bytes(Arc::new(b.to_ascii_lowercase())),
             ("lower", [Value::Str(s)]) => Value::Str(s.to_lowercase()),
             ("replace", [Value::Str(s), Value::Str(a), Value::Str(b)]) if !a.is_empty() => Value::Str(s.replace(a.as_str(), b)),
             ("contains", [Value::Str(s), Value::Str(p)]) => Value::Bool(s.contains(p.as_str())),
@@ -1262,7 +1288,8 @@ impl Interp {
                 match v {
                     Value::Str(s) => Value::Str(s.chars().skip(a).take(n).collect()),
                     Value::List(l) => Value::list(l.iter().skip(a).take(n).cloned().collect()),
-                    _ => return Err("slice(): потрібен text або list".into()),
+                    Value::Bytes(b) => crate::bytes::of(b.iter().skip(a).take(n).copied().collect()),
+                    _ => return Err("slice(): потрібен text, list або bytes".into()),
                 }
             }
             ("sort", [Value::List(l)]) => {
@@ -1384,7 +1411,7 @@ impl Interp {
                 | "lower" | "replace" | "contains" | "num" | "slice" | "sort" | "fail",
                 _,
             ) => return Err(format!("{}(): не ті аргументи", n)),
-            _ => return Err(format!("функції '{}' немає", n)),
+            (_, a) => return crate::bytes::call(n, a).unwrap_or_else(|| Err(format!("функції '{}' немає", n))),
         })
     }
 }
@@ -1459,11 +1486,15 @@ pub(crate) fn index(l: &Value, i: &Value) -> R<Value> {
             let v = usize::try_from(*i).ok().and_then(|k| l.get(k));
             v.cloned().ok_or_else(|| format!("немає елемента {} (довжина {})", i, l.len()))
         }
+        (Value::Bytes(b), Value::Int(i)) => {
+            let v = usize::try_from(*i).ok().and_then(|k| b.get(k));
+            v.map(|x| Value::Int(*x as i64)).ok_or_else(|| format!("немає байта {} (довжина {})", i, b.len()))
+        }
         (Value::Quant(b), Value::Int(i)) => {
             let idx = usize::try_from(*i).map_err(|_| format!("від'ємний індекс {}", i))?;
             Ok(Value::Float(qget(b, idx)?))
         }
-        (l, i) => Err(format!("індекс: list[int], quant[int] або map[text], а не {}[{}]", l.type_name(), i.type_name())),
+        (l, i) => Err(format!("індекс: list[int], bytes[int], quant[int] або map[text], а не {}[{}]", l.type_name(), i.type_name())),
     }
 }
 
@@ -1582,6 +1613,15 @@ pub(crate) fn lift2(a: &Value, b: &Value, f: F2) -> R<Value> {
 pub(crate) fn same(a: &Value, b: &Value) -> bool {
     matches!(binop("==", a, b), Ok(Value::Bool(true)))
 }
+/// Рівність мови: 1 == 1.0 і на верхньому рівні, і всередині списків та словників.
+fn equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x), Value::Float(y)) | (Value::Float(y), Value::Int(x)) => *x as f64 == *y,
+        (Value::List(x), Value::List(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| equal(x, y)),
+        (Value::Map(x), Value::Map(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| x.0 == y.0 && equal(x.1, y.1)),
+        _ => a == b,
+    }
+}
 pub(crate) fn binop(op: &str, a: &Value, b: &Value) -> R<Value> {
     use Value::*;
     let over = || "переповнення цілого числа".to_string();
@@ -1589,11 +1629,12 @@ pub(crate) fn binop(op: &str, a: &Value, b: &Value) -> R<Value> {
         ("==" | "!=", a, b) => {
             let eq = match (a, b) {
                 (Int(_), Float(_)) | (Float(_), Int(_)) => a.num()? == b.num()?,
-                _ => a == b,
+                _ => equal(a, b),
             };
             Bool(eq == (op == "=="))
         }
         ("+", Str(_), _) | ("+", _, Str(_)) => Str(format!("{}{}", a, b)),
+        ("+", Bytes(x), Bytes(y)) => crate::bytes::of([x.as_slice(), y].concat()),
         ("+", List(x), List(y)) => Value::list(x.iter().chain(y.iter()).cloned().collect()),
         ("+", Map(x), Map(y)) => {
             let mut m = x.clone();

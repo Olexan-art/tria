@@ -22,6 +22,10 @@ impl std::ops::Deref for Items {
     }
 }
 impl Items {
+    /// Міняє елемент на просте значення (число, bool). false: такого елемента немає.
+    pub fn replace(&mut self, at: usize, v: Value) -> bool {
+        self.v.get_mut(at).map(|x| *x = v).is_some()
+    }
     pub fn push(&mut self, v: Value) {
         self.depth = self.depth.max(v.depth() + 1);
         self.v.push(v);
@@ -67,6 +71,8 @@ pub enum Value {
     Str(String),
     List(Arc<Items>),
     Map(Arc<Fields>),
+    /// Сирі байти, спільні для всіх власників.
+    Bytes(Arc<Vec<u8>>),
     /// Квантовані числа (готовий пакет TQ8/TQ4).
     Quant(Vec<u8>),
     /// Кілька можливих станів із ймовірностями (сума = 1).
@@ -111,6 +117,11 @@ impl Value {
                 slot.set_at(rest, v)?;
                 m.depth = m.depth.max(slot.depth() + 1);
             }
+            (Value::Bytes(b), Value::Int(i)) if rest.is_empty() => {
+                let (n, v) = (b.len(), crate::bytes::byte(&v)?);
+                let at = usize::try_from(*i).ok().filter(|i| *i < n).ok_or(format!("немає байта {} (довжина {})", i, n))?;
+                Arc::make_mut(b)[at] = v;
+            }
             (s, k) => return Err(format!("{}[{}]: індекс для зміни має бути список[int] або map[text]", s.type_name(), k.type_name())),
         }
         Ok(())
@@ -134,6 +145,7 @@ impl Value {
             Value::Str(_) => "text",
             Value::List(_) => "list",
             Value::Map(_) => "map",
+            Value::Bytes(_) => "bytes",
             Value::Quant(_) => "quant",
             Value::Maybe(_) => "maybe",
             Value::Qubits(_) => "qubits",
@@ -218,6 +230,10 @@ impl fmt::Display for Value {
             Value::Bool(b) => write!(f, "{}", b),
             Value::Str(s) => write!(f, "{}", s),
             Value::Qubits(r) => write!(f, "{}", r),
+            Value::Bytes(b) => {
+                let show: String = b.iter().take(32).map(|x| format!("{:02x}", x)).collect();
+                write!(f, "<{} байтів: {}{}>", b.len(), show, if b.len() > 32 { "…" } else { "" })
+            }
             Value::Quant(b) => write!(f, "<quant {} байтів>", b.len()),
             Value::List(l) => {
                 write!(f, "[")?;
