@@ -40,6 +40,22 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     sha256(&outer)
 }
 
+pub type PacketReplayId = ([u8; 8], u64, u64, u64);
+pub type OpenedPacket = (PacketReplayId, u64, Vec<u8>);
+
+/// Порівняння байтів за сталий час (захист від timing side-channel при перевірці MAC/підписів).
+#[inline]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn wipe_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe { ptr::write_volatile(b, 0u8) };
@@ -160,13 +176,13 @@ impl Crypto3DContext {
         &self,
         packet: &[u8],
         now_ms: u64,
-    ) -> Result<(([u8; 8], u64, u64, u64), u64, Vec<u8>), &'static str> {
+    ) -> Result<OpenedPacket, &'static str> {
         if packet.len() < 88 + 32 || &packet[0..4] != b"TR3D" {
             return Err("INVALID_PACKET: некоректний заголовок TR3D");
         }
         let header = &packet[0..88];
         let space_id = &header[4..36];
-        if space_id != self.space_id {
+        if !ct_eq(space_id, &self.space_id) {
             return Err("DIM_X_REJECT: чужий простір (space_id)");
         }
         let mut sender_id = [0u8; 8];
@@ -199,7 +215,7 @@ impl Crypto3DContext {
         mac_in.extend_from_slice(ciphertext);
         let expected_mac = hmac_sha256(&key, &mac_in);
 
-        if expected_mac.as_slice() != mac {
+        if !ct_eq(&expected_mac, mac) {
             wipe_bytes(&mut key);
             return Err("CRYPTO_MAC_REJECT: підробка байтів або чужий ключ");
         }

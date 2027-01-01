@@ -4,6 +4,21 @@ use std::collections::BTreeMap;
 
 use crate::ir::{CryptoConfig, Edge, NodeDef, NodeOp, TriaGraph, Value};
 
+fn strip_line_comment(raw: &str) -> &str {
+    let mut in_quotes = false;
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
 pub fn parse_graph(source: &str) -> Result<TriaGraph, String> {
     let mut space_name = String::new();
     let mut in_crypto = false;
@@ -14,14 +29,13 @@ pub fn parse_graph(source: &str) -> Result<TriaGraph, String> {
 
     for (idx, raw) in source.lines().enumerate() {
         let line_no = idx + 1;
-        let line = raw.split("//").next().unwrap_or("").trim();
+        let line = strip_line_comment(raw).trim();
         if line.is_empty() {
             continue;
         }
 
-        if line.starts_with("space ") && line.ends_with('{') {
-            let inner = line["space ".len()..line.len() - 1].trim();
-            space_name = inner.trim_matches('"').to_string();
+        if let Some(rest) = line.strip_prefix("space ").and_then(|s| s.strip_suffix('{')) {
+            space_name = rest.trim().trim_matches('"').to_string();
             continue;
         }
         if line == "crypto {" {
@@ -63,8 +77,8 @@ pub fn parse_graph(source: &str) -> Result<TriaGraph, String> {
             continue;
         }
 
-        if line.starts_with("node ") {
-            let rest = line["node ".len()..].trim();
+        if let Some(rest) = line.strip_prefix("node ") {
+            let rest = rest.trim();
             let mut split = rest.splitn(2, ':');
             let name = split
                 .next()

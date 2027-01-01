@@ -39,6 +39,21 @@ impl TriaProgram {
     }
 }
 
+fn strip_comment(raw: &str) -> &str {
+    let mut in_quotes = false;
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
 pub fn parse_tria(source: &str) -> Result<TriaProgram, String> {
     let mut name = String::new();
     let mut section = String::new();
@@ -47,20 +62,20 @@ pub fn parse_tria(source: &str) -> Result<TriaProgram, String> {
     let mut potentials = BTreeMap::new();
 
     for (idx, raw) in source.lines().enumerate() {
-        let line = raw.split("//").next().unwrap_or("").trim();
+        let line = strip_comment(raw).trim();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with("field ") && line.ends_with('{') {
-            name = line["field ".len()..line.len() - 1].trim().to_string();
+        if let Some(rest) = line.strip_prefix("field ").and_then(|s| s.strip_suffix('{')) {
+            name = rest.trim().to_string();
             continue;
         }
         if line == "}" {
             section.clear();
             continue;
         }
-        if line.ends_with('{') {
-            section = line[..line.len() - 1].trim().to_string();
+        if let Some(sec) = line.strip_suffix('{') {
+            section = sec.trim().to_string();
             continue;
         }
 

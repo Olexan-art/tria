@@ -2,12 +2,13 @@
 //! поверх 3D-криптографічного конверта `TR3D` + обмежений replay/dedup кеш).
 
 use std::collections::{HashSet, VecDeque};
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::crypto3d::Crypto3DContext;
+use crate::crypto3d::{Crypto3DContext, PacketReplayId};
 
-pub type PacketReplayId = ([u8; 8], u64, u64, u64);
+pub type PeerMessage = (SocketAddr, u64, Vec<u8>);
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -63,8 +64,8 @@ impl PeerFabric {
     }
 
     /// Приймає 3D-криптопакет від сусіда, перевіряє 3 виміри + слот + HMAC + АНТИ-ДУБЛІКАТ.
-    pub fn recv_from_peer(&mut self) -> Result<Option<(SocketAddr, u64, Vec<u8>)>, &'static str> {
-        let mut buf = [0u8; 4096];
+    pub fn recv_from_peer(&mut self) -> Result<Option<PeerMessage>, &'static str> {
+        let mut buf = [0u8; 8192];
         match self.socket.recv_from(&mut buf) {
             Ok((n, from)) => {
                 let (replay_id, written_ms, plain) =
@@ -81,7 +82,8 @@ impl PeerFabric {
                 self.seen_order.push_back(replay_id);
                 Ok(Some((from, written_ms, plain)))
             }
-            Err(_) => Ok(None),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
+            Err(_) => Err("UDP_IO_ERROR: помилка читання UDP-сокета"),
         }
     }
 }

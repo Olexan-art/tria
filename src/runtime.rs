@@ -10,10 +10,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::crypto3d::hmac_sha256;
+use crate::crypto3d::{ct_eq, hmac_sha256};
 use crate::lang::TriaProgram;
 
-/// Перевіряє реальний HMAC-SHA256 тіла відповіді ключем із `TRIA_HMAC_KEY` (fail-closed).
+/// Перевіряє реальний HMAC-SHA256 тіла відповіді за сталий час ключем із `TRIA_HMAC_KEY` (fail-closed).
 fn verify_http_hmac(sig_header: Option<&str>, body: &str) -> bool {
     let Ok(key_str) = std::env::var("TRIA_HMAC_KEY") else {
         return false; // Без ключа перевірка за замовчуванням провалюється (fail-closed)
@@ -23,8 +23,12 @@ fn verify_http_hmac(sig_header: Option<&str>, body: &str) -> bool {
     };
     let expected_bytes = hmac_sha256(key_str.as_bytes(), body.as_bytes());
     let expected_hex: String = expected_bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    let trimmed = val.trim().strip_prefix("hmac:").unwrap_or(val.trim());
-    trimmed.eq_ignore_ascii_case(&expected_hex)
+    let trimmed = val
+        .trim()
+        .strip_prefix("hmac:")
+        .unwrap_or(val.trim())
+        .to_ascii_lowercase();
+    ct_eq(trimmed.as_bytes(), expected_hex.as_bytes())
 }
 
 /// Результат реального HTTP-запиту через TRIA Fetch (аналог reqwest).
@@ -203,7 +207,7 @@ pub fn run_sync(prog: &TriaProgram, src_dir: &Path, dst_dir: &Path) -> Result<Sy
         let mut dst_bytes = fs::read(&dst_path).unwrap_or_default();
 
         let num_chunks = src_bytes.len().div_ceil(chunk_size).max(1);
-        let mut file_dirty = dst_bytes.len() != src_bytes.len();
+        let mut file_dirty = !dst_path.exists() || dst_bytes.len() != src_bytes.len();
         if dst_bytes.len() < src_bytes.len() {
             dst_bytes.resize(src_bytes.len(), 0);
         }

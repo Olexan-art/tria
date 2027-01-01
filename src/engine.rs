@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::crypto3d::hmac_sha256;
+use crate::crypto3d::{ct_eq, hmac_sha256};
 use crate::fabric::{now_ms, PeerFabric};
 use crate::ir::{NodeOp, TriaGraph, Value};
 use crate::sha256::sha256;
@@ -16,13 +16,14 @@ pub fn sign_route_label(trust_key: &[u8], space: &str, label: &str) -> String {
     mac[..16].iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Криптографічна перевірка підпису маршруту (fail-closed).
+/// Криптографічна перевірка підпису маршруту за сталий час (fail-closed).
 pub fn verify_route_sig(trust_key: &[u8], space: &str, label: &str, sig: Option<&str>) -> bool {
     let Some(s) = sig else {
         return false;
     };
     let expected = sign_route_label(trust_key, space, label);
-    s.trim().eq_ignore_ascii_case(&expected)
+    let candidate = s.trim().to_ascii_lowercase();
+    ct_eq(candidate.as_bytes(), expected.as_bytes())
 }
 
 #[derive(Clone, Debug)]

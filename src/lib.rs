@@ -191,4 +191,57 @@ space "failclosed.test" {
         gf.mul_add_slice(&mut buf, &src, 0x53);
         assert_eq!(buf, [0u8; 4]);
     }
+
+    #[test]
+    fn test_url_with_double_slash_and_empty_file_sync_and_ct_eq() {
+        use super::crypto3d::ct_eq;
+        use super::lang::parse_tria;
+        use super::runtime::run_sync;
+
+        // 1. // всередині лапок (URL) не має обрізатися як коментар
+        let url_prog = r#"
+space "url.test" {
+  node U : const("https://ukraine.ua/status") // коментар після рядка
+  node P : print()
+  U -> P
+}
+"#;
+        let g = parse_graph(url_prog).unwrap();
+        let rep = execute_graph(&g, None).unwrap();
+        assert_eq!(rep.prints, vec!["[P] https://ukraine.ua/status"]);
+
+        // 2. Constant-time порівняння
+        assert!(ct_eq(b"abcdef", b"abcdef"));
+        assert!(!ct_eq(b"abcdef", b"abcdeg"));
+        assert!(!ct_eq(b"abc", b"abcd"));
+
+        // 3. Порожній 0-байтний файл має створюватися в dst_dir під час sync
+        let base = std::env::temp_dir().join("tria_empty_sync_test");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("empty.txt"), b"").unwrap();
+
+        let sync_prog = parse_tria(
+            r#"
+field S {
+  attractor {
+    mode sync
+  }
+  invariants {
+    chunk_bytes 1024
+  }
+  potentials {
+    weight_latency 1
+  }
+}
+"#,
+        )
+        .unwrap();
+        let res = run_sync(&sync_prog, &src, &dst).unwrap();
+        assert_eq!(res.files_updated, 1);
+        assert!(dst.join("empty.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

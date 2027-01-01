@@ -30,8 +30,8 @@ pub fn fast_hash64(data: &[u8]) -> u64 {
         let mut v3 = 0u64;
         let mut v4 = 0u64.wrapping_sub(P1);
 
-        let mut chunks = data.chunks_exact(32);
-        for c in &mut chunks {
+        let (chunks, rem) = data.as_chunks::<32>();
+        for c in chunks {
             let k1 = u64::from_le_bytes(c[0..8].try_into().unwrap());
             let k2 = u64::from_le_bytes(c[8..16].try_into().unwrap());
             let k3 = u64::from_le_bytes(c[16..24].try_into().unwrap());
@@ -53,7 +53,6 @@ pub fn fast_hash64(data: &[u8]) -> u64 {
             h64 = h64.wrapping_mul(P1).wrapping_add(P4);
         }
 
-        let rem = chunks.remainder();
         h64 = h64.wrapping_add(len as u64);
         h64 = finalize_tail(h64, rem);
     } else {
@@ -100,13 +99,19 @@ pub struct Gf256 {
     log: [u8; 256],
 }
 
+impl Default for Gf256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Gf256 {
     pub fn new() -> Self {
         let mut exp = [0u8; 512];
         let mut log = [0u8; 256];
         let mut x: u16 = 1;
-        for i in 0..255 {
-            exp[i] = x as u8;
+        for (i, slot) in exp.iter_mut().enumerate().take(255) {
+            *slot = x as u8;
             log[x as usize] = i as u8;
             x <<= 1;
             if x & 0x100 != 0 {

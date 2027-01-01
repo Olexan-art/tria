@@ -196,16 +196,27 @@ fn main() {
                 process::exit(1);
             });
             println!(
-                "▶ TRIA DAEMON v0.3 активний на {} | space=\"{}\" | сусіди={:?}",
+                "▶ TRIA DAEMON v0.3.1 активний на {} | space=\"{}\" | сусіди={:?}",
                 fab.local_addr, graph.space_name, fab.peers
             );
+            // Одноразовий початковий запуск графу (якщо є сусіди для peer_emit)
+            if !fab.peers.is_empty() {
+                if let Ok(rep) = execute_graph(&graph, Some(&mut fab)) {
+                    println!("  [INIT] кроків={}, відправлено пакетів={}", rep.steps_executed, rep.peer_emits);
+                }
+            }
+            // Подієвий прийом без нескінченного спаму peer_emit
             loop {
-                match execute_graph(&graph, Some(&mut fab)) {
-                    Ok(rep) => {
-                        for line in &rep.prints {
-                            println!("  [RECV] {}", line);
-                        }
+                match fab.recv_from_peer() {
+                    Ok(Some((from, w_ms, plain))) => {
+                        println!(
+                            "  [RECV {} @ {}ms] {}",
+                            from,
+                            w_ms,
+                            String::from_utf8_lossy(&plain)
+                        );
                     }
+                    Ok(None) => {}
                     Err(e) => eprintln!("  [REJECT] {}", e),
                 }
             }
