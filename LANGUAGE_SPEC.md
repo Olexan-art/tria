@@ -545,7 +545,8 @@ print(find(b, "i"), utf8(slice(b, 0, 3)))   # 1 hi!
 | `seal(key, nonce, aad, data)`, `open(key, nonce, aad, data)` | ChaCha20-Poly1305, RFC 8439: 32-byte key, 12-byte nonce. `open` gives `nil` if the data was changed |
 
 - **Never use one nonce twice with the same key.**
-- The cryptography is checked against known answers and against Node.js, but has had no independent security audit.
+- The cryptography is checked against known answers and against Node.js, but has had no independent security audit. Treat it as experimental and do not protect critical secrets with it.
+- The built-in functions avoid branches and table lookups that depend on secrets, but this has not been confirmed by timing measurements. TRIA code around them gives no such protection: in particular, do not compare secret tags with `==`; let `open` check them.
 
 ## 23. Libraries (`libs/`)
 
