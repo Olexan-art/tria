@@ -296,7 +296,7 @@ fn fast_equals_slow() {
         "burst { x > 5: \"a\", y > 5: \"b\", true: \"c\" }", "burst { x > 5: x, z > 2: y }", "any(near(b)) and not b or x == y", "count(near(b))", "count(around(z, x))",
         "if b { z } else { w }", "if b { 1 } else { \"t\" }", "z + \"!\"", "if z > 2 { \"hi\" } else { \"lo\" } + \"?\"", "z == w", "z == \"q\"", "-z", "-w", "not z", "here", "max(z[x: 0..x])",
         "9223372036854775800 + x", "z * 4611686018427387904", "nil", "sum(near(n))", "[x, y]", "u + x", "?{1: 1, x: 1}", "min(w, 3)", "if x { 1 } else { 2 }", "x and true",
-        "r[x: x - 1]", "x % 7 - y % 5 * 2", "if t == 0 or x < 0 { 0 } else { r[t: t - 1] + 1 }", "sum(near(z[x: 5], y))", "l[1] + x", "text(x)", "other.v[x, y]", "-7 % 3 + (x - 50) % 7",
+        "r[x: x - 1]", "x % 7 - y % 5 * 2", "if t == 0 or x < 0 { 0 } else { r[t: t - 1] + 1 }", "sum(near(z[x: 5], y))", "l[1] + x", "text(x)", "other.v[x, y]", "[1, 2, 3] |> map(x => x * 2 + y) |> sum()", "x + y |> f(3)", "if [x, y] |> filter(v => v > z) |> len() > 1 { x } else { y }", "-7 % 3 + (x - 50) % 7",
     ];
     for (i, rule) in rules.iter().enumerate() {
         let out = both(&format!(
@@ -351,6 +351,33 @@ fn program_has_no_top_to_bottom_order() {
     assert_eq!(out("x = x + 1\nprint(x)\nlet x = 1"), "2");
     let e = run("let a = b\nlet b = a\nprint(a)").unwrap_err();
     assert!(e.contains("залежить сам від себе"), "{e}");
+}
+#[test]
+fn pipes_and_arrows() {
+    assert_eq!(out("print([3, 1, 2] |> map(x => x * 10) |> filter(x => x > 10) |> sum())"), "50");
+    assert_eq!(out("fn add(a, b) { return a + b }\nlet r = 1 + 1\n  |> add(3)\n  |> text\nprint(r + \"!\")"), "5!");
+    // Змінна стрілки не зачіпає однойменних глобальних, клітинок і зовнішніх стрілок
+    assert_eq!(out("let x = 7\nprint([1, 2] |> map(x => [x, 5] |> map(x => x + 1) |> sum()), x)"), "[8, 9] 7");
+    assert_eq!(out("space s[x] {\na = x * 2\nb = [1, 2] |> map(a => a + x) |> sum()\nc = [0, 1] |> map(d => a[x: x + d])\n}\nprint(s.b[10], s.c[3])"), "23 [6, 8]");
+    assert_eq!(out("print([[1, 2], [3, 4]] |> map(p => p[1]))"), "[2, 4]");
+    // Простір перераховує те, що прочитано всередині стрілки
+    assert_eq!(out("space s[x] {\na = 0\nb = [0, 1] |> map(d => a[x: x + d]) |> sum()\n}\nlet r = s.b[0]\ns.a[1] = 5\nprint(r, s.b[0])"), "0 5");
+    assert_eq!(out("print(sqrt(16), floor(2.7), round(2.5), abs(-3), div(7, 2), bit(5, 2), cos(0))"), "4 2 3 3 3 1 1");
+    for s in ["map([1], 2)", "[1] |> f(x => x)", "5 |> map(x => x)", "[1] |> filter(x => 1)", "[1] |> map(x => x@time)", "1 |> 2", "div(1, 0)",
+        "sqrt(-1)", "bit(1, 64)", "floor(1000000000000000000000.5)", "map([1], 2, x => x)", "[1] |> map(x => x, 2)"] {
+        let e = run(s).expect_err(s);
+        assert!(e.starts_with("Рядок "), "{s}: {e}");
+    }
+}
+#[test]
+fn arrows_keep_maybe_correlations() {
+    // m + m: два незалежні кидки; m |> map(...): той самий кидок двічі
+    assert_eq!(out("let m = ?{1: 1, 2: 1}\nprint(m + m)\nprint(m |> map(x => x + x))"), "?{2: 25.0%, 3: 50.0%, 4: 25.0%}|?{2: 50.0%, 4: 50.0%}");
+    assert_eq!(out("let d = ?{1: 1, 2: 1, 3: 1, 4: 1}\nprint(d |> filter(x => x > 2))"), "?{3: 50.0%, 4: 50.0%}");
+    assert_eq!(out("print(?{1: 1, 2: 1} |> map(x => ?{0: 1, x: 1}))"), "?{0: 50.0%, 1: 25.0%, 2: 25.0%}");
+    assert!(run("?{1: 1} |> filter(x => x > 5)").is_err());
+    // Стрілка всередині умови, що розгалужується на всі стани
+    assert_eq!(out("let m = ?{1: 1, 5: 1}\nprint(if ([1, 2, 3] |> filter(x => x > 2) |> len()) + m > 3 { m } else { 0 })"), "?{0: 50.0%, 5: 50.0%}");
 }
 #[test]
 fn language_works_without_sync_plugin() {

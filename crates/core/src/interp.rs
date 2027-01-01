@@ -602,6 +602,7 @@ impl Interp {
             }
             Expr::Cell(None, n, ixs) if !self.is_here_cell(n) => {
                 let [Ix { axis: None, from, to: None }] = ixs.as_slice() else {
+                    let n = n.split('#').next().unwrap_or(n);
                     return Err(format!("'{}' не клітинка цього простору, тож індекс має бути один", n));
                 };
                 return self.eval(&Expr::Index(Box::new(Expr::Var(n.clone())), Box::new(from.clone())));
@@ -674,6 +675,13 @@ impl Interp {
                     _ => return Err("індекс: список[ціле] або quant[ціле]".into()),
                 }
             }
+            Expr::Each(op, src, var, body) => {
+                let src = self.eval(src)?;
+                self.frames.last_mut().unwrap().push(vec![(var.clone(), Value::Nil)]);
+                let r = self.each(op, src, body);
+                self.frames.last_mut().unwrap().pop();
+                r?
+            }
             Expr::Call(n, a) => {
                 // Згортка області: числа не перетворюються на список значень
                 if let Some(Expr::Cell(Some(sp), c, ixs)) = a.first() {
@@ -693,6 +701,52 @@ impl Interp {
                 self.call(n, a)?
             }
         })
+    }
+
+    /// Значення стрілки для `v` (її змінна лежить у верхньому scope).
+    fn arrow(&mut self, body: &Expr, v: Value) -> R<Value> {
+        self.frames.last_mut().unwrap().last_mut().unwrap()[0].1 = v;
+        self.eval(body)
+    }
+
+    fn each(&mut self, op: &str, src: Value, body: &Expr) -> R<Value> {
+        match (op, src) {
+            ("map", Value::List(l)) => Ok(Value::List(l.into_iter().map(|v| self.arrow(body, v)).collect::<R<_>>()?)),
+            ("filter", Value::List(l)) => {
+                let mut out = Vec::new();
+                for v in l {
+                    if truthy(&self.arrow(body, v.clone())?)? {
+                        out.push(v);
+                    }
+                }
+                Ok(Value::List(out))
+            }
+            // Кожен стан обробляється цілим, тому зв'язок між його частинами не губиться
+            ("map", Value::Maybe(l)) => {
+                let mut out = Vec::new();
+                for (v, p) in l {
+                    match self.arrow(body, v)? {
+                        Value::Maybe(m) => out.extend(m.into_iter().map(|(v, q)| (v, p * q))),
+                        v => out.push((v, p)),
+                    }
+                }
+                Value::maybe(out)
+            }
+            // Умовна ймовірність: лишаються стани, сумісні з умовою
+            ("filter", Value::Maybe(l)) => {
+                let mut out = Vec::new();
+                for (v, p) in l {
+                    if truthy(&self.arrow(body, v.clone())?)? {
+                        out.push((v, p));
+                    }
+                }
+                if out.iter().all(|x| x.1 == 0.0) {
+                    return Err("filter(): жоден стан не відповідає умові".into());
+                }
+                Value::maybe(out)
+            }
+            (op, v) => Err(format!("{}() не працює з {}", op, v.type_name())),
+        }
     }
 
     fn args(&mut self, l: &[Expr]) -> R<Vec<Value>> {
@@ -798,6 +852,27 @@ impl Interp {
                     Value::List((0..n).map(|i| Value::Float(a + step * (i as f64))).collect())
                 }
             }
+            ("pi", []) => Value::Float(std::f64::consts::PI),
+            ("sqrt", [v]) => match v.num()? {
+                x if x >= 0.0 => Value::Float(x.sqrt()),
+                _ => return Err("sqrt(): число має бути >= 0".into()),
+            },
+            ("sin", [v]) => Value::Float(v.num()?.sin()),
+            ("cos", [v]) => Value::Float(v.num()?.cos()),
+            ("abs", [Value::Int(n)]) => Value::Int(n.checked_abs().ok_or("переповнення цілого числа")?),
+            ("abs", [v]) => Value::Float(v.num()?.abs()),
+            ("floor" | "round", [Value::Int(n)]) => Value::Int(*n),
+            ("floor" | "round", [v]) => {
+                let x = if n == "floor" { v.num()?.floor() } else { v.num()?.round() };
+                if !(-9.2e18..=9.2e18).contains(&x) {
+                    return Err(format!("{}(): число не вміщується в int", n));
+                }
+                Value::Int(x as i64)
+            }
+            ("div", [Value::Int(_), Value::Int(0)]) => return Err("ділення на нуль".into()),
+            ("div", [Value::Int(a), Value::Int(b)]) => Value::Int(a.checked_div(*b).ok_or("переповнення цілого числа")?),
+            ("bit", [Value::Int(a), Value::Int(k)]) if (0..64).contains(k) => Value::Int(a >> k & 1),
+            ("map" | "filter", _) => return Err(format!("{}(значення, x => вираз): потрібна стрілка", n)),
             ("text", [v]) => Value::Str(v.to_string()),
             ("type", [v]) => Value::Str(v.type_name().into()),
             ("now", []) => Value::Int(unix().as_secs() as i64),
@@ -870,7 +945,8 @@ impl Interp {
                 "listen" | "len" | "size" | "push" | "range" | "zeros" | "linspace" | "text" | "type" | "now"
                 | "now_ms" | "seed" | "quant8" | "quant4" | "dequant" | "qdot" | "qsum" | "qmean" | "qmin" | "qmax"
                 | "collapse" | "likely" | "chance" | "expect" | "entropy" | "sum" | "avg" | "min" | "max" | "count"
-                | "any" | "all" | "join" | "point" | "computed",
+                | "any" | "all" | "join" | "point" | "computed" | "pi" | "sqrt" | "sin" | "cos" | "abs" | "floor"
+                | "round" | "div" | "bit",
                 _,
             ) => return Err(format!("{}(): не ті аргументи", n)),
             _ => return Err(format!("функції '{}' немає", n)),
@@ -1609,7 +1685,9 @@ impl Interp {
         let mut names = Vec::new();
         each_expr(cond, &mut |e| {
             if let Expr::Var(n) = e {
-                if !names.contains(n) {
+                // Змінна стрілки, що живе лише всередині самої умови, тут ще не існує
+                let inner = n.contains('#') && !self.frames.last().unwrap().iter().flatten().any(|(k, _)| k == n);
+                if !inner && !names.contains(n) {
                     names.push(n.clone());
                 }
             }
