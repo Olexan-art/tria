@@ -1,4 +1,4 @@
-# TRIA Language Specification (v0.8)
+# TRIA Language Specification (v0.9)
 
 > **Audience:** Human developers and AI coding agents.
 > Read this specification to write valid, idiomatic, bug-free `.tria` programs on the first try.
@@ -9,12 +9,13 @@
 
 **TRIA** is a standalone, dynamically typed, multi-dimensional programming language with a zero-dependency Rust runtime (`tria`).
 
-Its five core pillars are:
+Its six core pillars are:
 1. **Standard Expressive Core:** Variables (`let`), functions (`fn`), loops (`for`, `while`), conditionals (`if`/`else if`/`else`), lists, Unicode identifiers (`температура`, `місто`), REPL, and `.tria` scripts.
 2. **Multi-Dimensional Variables (`@dim`):** Every top-level variable carries built-in temporal/history dimensions (`@time`, `@ver`, `@prev`, `@history`, `@dims`) plus arbitrary user-defined dimensions (`x@trust = 95`, `x@geo = "Київ"`).
 3. **First-Class Quantization (`TQ8` / `TQ4`):** Numeric vectors can be compressed into 8-bit (`quant8`) or 4-bit (`quant4`) blocks and operated on directly (`q[i]`, `len(q)`, `qdot`, `qsum`, `qmean`, `qmin`, `qmax`, `q1 + q2`, `q * k`) without unpacking to a list.
 4. **Probabilistic Superposition (`?{...}`):** Uncertain values hold weighted states simultaneously; arithmetic and comparison operators lift automatically across all states (`d + d`), with `expect()`, `entropy()`, `chance()`, `likely()`, and `collapse()`.
 5. **Spaces (`space`):** One rule describes every point of an N-dimensional space; a region of points is computed in one pass (section 12).
+6. **Quantum Registers (`qubits`):** Exact state-vector simulation with complex amplitudes, where ordinary TRIA expressions act as oracles (section 16).
 
 TRIA also includes reactive dataflow (`flow`, `on`) and optional multi-channel state synchronization (`channel`, `sync`, `listen`).
 
@@ -75,7 +76,9 @@ index       = [ IDENT ":" ] expr [ ".." expr ] ;
 expr_list   = expr { "," expr } ;
 param_list  = IDENT { "," IDENT } ;
 
-expr        = or_expr ;
+expr        = or_expr { "|>" IDENT [ "(" [ call_args ] ")" ] } ;
+call_args   = expr_list | [ expr_list "," ] arrow ;
+arrow       = IDENT "=>" expr ;              (* only for map, filter, mark, permute *)
 or_expr     = and_expr { "or" and_expr } ;
 and_expr    = eq_expr  { "and" eq_expr } ;
 eq_expr     = cmp_expr { ( "==" | "!=" ) cmp_expr } ;
@@ -83,7 +86,7 @@ cmp_expr    = add_expr { ( "<" | ">" | "<=" | ">=" ) add_expr } ;
 add_expr    = mul_expr { ( "+" | "-" ) mul_expr } ;
 mul_expr    = unary    { ( "*" | "/" | "%" ) unary } ;
 unary       = ( "-" | "not" ) unary | postfix ;
-postfix     = primary { "(" [ expr_list ] ")" | "[" expr "]" } ;
+postfix     = primary { "(" [ call_args ] ")" | "[" expr "]" } ;
 
 primary     = INT | FLOAT | STR | "true" | "false" | "nil"
             | IDENT [ "@" IDENT ]
@@ -98,6 +101,7 @@ primary     = INT | FLOAT | STR | "true" | "false" | "nil"
 ```
 
 ### 3.3 Operator Precedence (Lowest to Highest)
+0. `|>` (pipe; the only operator that may start a new line)
 1. `or` (short-circuiting on `bool`)
 2. `and` (short-circuiting on `bool`)
 3. `==`, `!=`
@@ -122,6 +126,7 @@ primary     = INT | FLOAT | STR | "true" | "false" | "nil"
 | `list` | Dynamic heterogeneous list | `[1, "a", true]` |
 | `maybe` | Weighted probability distribution (max 4096 states, normalized to sum 1.0) | `?{ "sun": 70, "rain": 30 }` |
 | `quant` | Compact 8-bit (`TQ8`) or 4-bit (`TQ4`) affine-quantized numeric vector (max 65,536 elements) | `quant8([1, 2, 3])` |
+| `qubits` | Quantum register of 1 to 20 qubits (complex amplitudes) | `qubits(2)` |
 
 **Division note:** `/` always returns `float` (`7 / 2 == 3.5`). Division or modulo by `0` raises a runtime error.
 **String concatenation:** `+` with either operand as `str` converts the other operand to string and concatenates (`"v=" + 1` -> `"v=1"`).
@@ -263,6 +268,12 @@ a = 5   # prints: b changed to 10
 | `join(list, sep)` | `(list, text)` | `text` | Concatenate items |
 | `point(n, v)` | `(int, any)` | `list` | `n` copies of `v`, useful as a coordinate list |
 | `computed()` | none | `int` | How many space cells have been computed so far |
+| `map(v, x => e)` / `filter(v, x => cond)` | `list \| maybe` | same kind | See section 15 |
+| `pi() sqrt(x) sin(x) cos(x)` | `num` | `float` | Radians; `sqrt` of a negative number is an error |
+| `abs(x)` | `num` | `num` | Keeps `int` as `int` |
+| `floor(x)` / `round(x)` | `num` | `int` | |
+| `div(a, b)` | `(int, int)` | `int` | Integer division truncated toward zero, pairs with `%` |
+| `bit(a, k)` | `(int, int)` | `int` | Bit `k` (0 to 63) of `a` |
 
 ---
 
@@ -342,3 +353,56 @@ print(if x > 5 { x * 2 } else { x - 1 })   # ?{0: 25.0%, 20: 75.0%}
 ## 14. Sync Plugin
 
 Sections 5 (`@from`, `@via`) and 10 are provided by the optional crate `tria-sync`. In a build with `--no-default-features`, `channel`, `sync` and `device` raise an error.
+
+---
+
+## 15. Pipes and Arrows
+
+`a |> f(b)` is exactly `f(a, b)`; `a |> f` is `f(a)`. A chain may continue on the next line:
+
+```tria
+let total = [3, 1, 2]
+  |> map(x => x * 10)
+  |> filter(x => x > 10)
+  |> sum()                 # 50
+```
+
+- An arrow `x => expr` is allowed only as the last argument of `map`, `filter`, `mark`, `permute`. It is not a value: it cannot be stored or passed to your own function.
+- The arrow variable hides any variable, axis or cell with the same name inside the body only.
+- **On `maybe`:** `map` transforms every state as a whole; `filter` conditions the distribution on the predicate and renormalizes (an error if nothing is left).
+
+**Pitfall:** operators treat operands as independent, so `m + m` is two separate throws. Use `m |> map(x => x + x)` for the same throw twice.
+
+---
+
+## 16. Quantum Registers
+
+`qubits(n)` creates `n` qubits (1 to 20) in state 0; `qubits(n, k)` starts in basis state `k`. **Qubit 0 is the lowest bit** of the state number. Printed kets show the highest qubit on the left.
+
+This is an exact simulation on an ordinary processor: memory and time grow as `2^n`, so there is no quantum speedup. Registers are ordinary immutable values: a gate returns a new register, and copying is allowed although real hardware forbids it.
+
+```tria
+let bell = qubits(2) |> h(0) |> cnot(0, 1)
+print(bell)                                  # 0.707|00⟩ + 0.707|11⟩
+print(outcomes(bell))                        # ?{0: 50.0%, 3: 50.0%}
+```
+
+| Function | Meaning |
+|---|---|
+| `h x y z s t (r, q)` | One-qubit gates |
+| `rx ry rz phase (r, q, angle)` | Rotations, radians |
+| `cnot cz swap (r, a, b)`, `cphase(r, a, b, angle)`, `toffoli(r, a, b, target)` | Multi-qubit gates; in `cnot` the control comes first |
+| `qft(r)`, `iqft(r)`, `qft(r, first, count)` | Quantum Fourier transform and its inverse, whole register or part of it |
+| `mark(r, k => cond)` | Oracle: flips the sign of every basis state `k` where `cond` is `true` |
+| `permute(r, k => expr)` | Moves state `k` to `expr`; an error if the function is not reversible |
+| `outcomes(r)`, `outcomes(r, [q0, q1])` | Measurement distribution as `maybe`; `q0` becomes the lowest bit. Max 4096 results |
+| `measure(r)` | One random result for the whole register; `r` itself does not change |
+| `observe(r, q)` | `[bit, register after measuring q]` |
+| `entanglement(r, q)` | Entropy of qubit `q` in bits: 0 independent, 1 fully entangled |
+| `amps(r)` | List of `[re, im]` |
+| `len(r)` | Number of qubits |
+
+- `measure` and `observe` use the PRNG seeded by `seed(n)` and are not allowed inside space rules.
+- Separate `outcomes` calls are independent distributions. To compare entangled qubits, take the joint result: `outcomes(r) |> map(m => bit(m, 0) == bit(m, 1))`.
+- `x@history` of a variable holding more than 12 qubits keeps only the current register.
+- Your own functions take priority over gates with the same name.

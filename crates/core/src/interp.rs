@@ -1,4 +1,4 @@
-//! Виконавець TRIA v0.8.
+//! Виконавець TRIA v0.9.
 use crate::codec::enc;
 use crate::fast::{self, Region};
 use crate::parser::{each_expr, Block, Expr, Ix, Kind, Stmt};

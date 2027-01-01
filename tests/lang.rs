@@ -454,6 +454,15 @@ fn quantum_algorithms() {
         &[(0, 0.25), (4, 0.25), (8, 0.25), (12, 0.25)]);
 }
 #[test]
+fn quantum_examples() {
+    let s = out(include_str!("../examples/13_entanglement.tria"));
+    assert!(s.contains("заплутаність: 1 біт") && s.contains("S = 2.828"), "{s}");
+    let s = out(include_str!("../examples/14_grover.tria"));
+    assert!(s.contains("кроків: 25 ") && s.contains("перевірка: 417960") && s.contains("імовірність: 99.9 %"), "{s}");
+    let s = out(include_str!("../examples/15_shor_period.tria"));
+    assert!(s.contains("?{0: 25.0%, 4: 25.0%, 8: 25.0%, 12: 25.0%}") && s.ends_with("період: 4 множники 15: 3 5"), "{s}");
+}
+#[test]
 fn quantum_errors_and_codec() {
     for s in ["qubits(0)", "qubits(21)", "qubits(2, 4)", "h(1, 0)", "qubits(2) |> h(2)", "qubits(2) |> h(-1)", "qubits(2) |> cnot(1, 1)", "qubits(2) |> h()", "qubits(1) |> rx(0)",
         "qubits(2) |> h(0.5)", "qubits(2) |> qft(1, 2)", "qubits(1) |> mark(k => 1)", "qubits(1) |> permute(k => 0)", "qubits(1) |> permute(k => k + 1)", "qubits(1) |> map(k => k)",
