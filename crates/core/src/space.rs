@@ -98,6 +98,8 @@ pub struct SpaceState {
     pub spaces: HashMap<String, Arc<Space>>,
     pub cells: Vec<(Arc<Space>, Arc<Expr>)>,
     points: Arc<Memo>,
+    /// Задані вручну точки кожного правила.
+    pub set: HashMap<usize, Vec<Point>>,
     pub memo: Memo,
     /// Спільна для потоків пам'ять, лише для читання.
     base: Arc<Memo>,
@@ -129,6 +131,9 @@ impl SpaceState {
         }
         self.reads[0].push((what, who));
     }
+    pub fn point(&self, k: &Key) -> Option<&Value> {
+        self.points.get(k)
+    }
     pub fn peek(&self, k: &Key) -> Option<Value> {
         self.points.get(k).or_else(|| self.memo.get(k)).or_else(|| self.base.get(k)).cloned()
     }
@@ -140,7 +145,10 @@ impl SpaceState {
         let pts = Arc::make_mut(&mut self.points);
         let mut todo = keys.clone();
         for k in keys {
-            pts.insert(k, v.clone());
+            let (id, p) = (k.0, k.1.clone());
+            if pts.insert(k, v.clone()).is_none() {
+                self.set.entry(id).or_default().push(p);
+            }
         }
         while let Some(k) = todo.pop() {
             self.memo.remove(&k);

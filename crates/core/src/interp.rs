@@ -1,21 +1,22 @@
-//! Виконавець TRIA v0.7.
-use crate::channel::{Channel, Light, Sound, Udp};
-use crate::parser::{Block, Expr, Ix, Kind, Stmt};
+//! Виконавець TRIA v0.8.
+use crate::codec::enc;
+use crate::fast::{self, Region};
+use crate::parser::{each_expr, Block, Expr, Ix, Kind, Stmt};
+use crate::plugin::Plugin;
 use crate::quant::{
     qadd, qdot, qget, qlen, qmax, qmean, qmin, qscale, qsum, QuantBlock4, QuantBlock8,
     MAX_QUANT_LEN,
 };
 use crate::space::{Coord, Key, Point, Space, SpaceState};
 use crate::value::{Value, MAX_STATES};
-use crate::wire::{enc, id16, open, seal, Packet};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type R<T> = Result<T, String>;
 type LocalScope = Vec<(String, Value)>;
-type FnDef = Arc<(Vec<String>, Block)>;
+pub(crate) type FnDef = Arc<(Vec<String>, Block)>;
 
 const MAX_HISTORY: usize = 64;
 
@@ -23,14 +24,6 @@ enum Ctl {
     Next,
     Break,
     Return(Value),
-}
-
-#[derive(Clone)]
-struct SyncMeta {
-    clock: u32,
-    sender: u16,
-    via: String,
-    channels: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -73,15 +66,23 @@ pub struct Interp {
     fns: HashMap<String, FnDef>,
     flows: HashMap<String, Expr>,
     flow_stack: Vec<String>,
-    syncs: HashMap<String, SyncMeta>,
-    channels: HashMap<String, Box<dyn Channel>>,
+    /// Синхронізація (необов'язкова).
+    pub plugin: Option<Box<dyn Plugin>>,
+    synced: HashSet<String>,
+    /// Знімок вимірів плагіна для потоків.
+    plugin_dims: HashMap<(String, String), Value>,
+    /// Ще не обчислені `let` верхнього рівня: рахуються тоді, коли знадобляться.
+    pending: HashMap<String, Expr>,
+    forced: HashSet<String>,
     handlers: Vec<(String, Value, Block)>,
     firing: bool,
-    device: u16,
-    key: Option<Vec<u8>>,
     rng: u64,
     depth: usize,
     pub(crate) sp: SpaceState,
+    /// Вимикає швидкий рушій (для звірки результатів у тестах).
+    pub slow: bool,
+    /// Скільки областей порахував швидкий рушій.
+    pub fast_runs: usize,
     /// Якщо Some, print пише сюди (для тестів).
     pub capture: Option<Vec<String>>,
 }
@@ -105,8 +106,14 @@ fn bytes_of(v: &Value) -> Vec<u8> {
     b
 }
 
+impl Default for Interp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Interp {
-    pub fn new(key: Option<Vec<u8>>) -> Self {
+    pub fn new() -> Self {
         let t = unix().as_nanos() as u64 ^ ((std::process::id() as u64) << 32);
         Interp {
             globals: HashMap::new(),
@@ -115,21 +122,26 @@ impl Interp {
             fns: HashMap::new(),
             flows: HashMap::new(),
             flow_stack: vec![],
-            syncs: HashMap::new(),
-            channels: HashMap::new(),
+            plugin: None,
+            synced: HashSet::new(),
+            plugin_dims: HashMap::new(),
+            pending: HashMap::new(),
+            forced: HashSet::new(),
             handlers: vec![],
             firing: false,
-            device: id16(&t.to_string()),
-            key,
             rng: t | 1,
             depth: 0,
             sp: SpaceState::default(),
+            slow: false,
+            fast_runs: 0,
             capture: None,
         }
     }
 
     pub fn run(&mut self, prog: &Block) -> R<Option<Value>> {
-        // Функції та потоки видно звідусіль, порядок оголошення неважливий
+        // Програма не читається зверху вниз: функції, потоки, простори й let видно звідусіль
+        self.pending.clear();
+        self.forced.clear();
         let now = unix_ms();
         for s in prog.iter() {
             match &s.kind {
@@ -139,6 +151,9 @@ impl Interp {
                 Kind::Flow(n, e) => {
                     self.flows.insert(n.clone(), e.clone());
                     self.meta.entry(n.clone()).or_insert_with(|| VarMeta::new(Value::Nil, now));
+                }
+                Kind::Let(n, e) if !self.globals.contains_key(n) && !self.pending.contains_key(n) => {
+                    self.pending.insert(n.clone(), e.clone());
                 }
                 Kind::Space(n, axes, cells) => self.declare_space(n, axes, cells).map_err(|m| at(s.line, m))?,
                 _ => {}
@@ -200,9 +215,18 @@ impl Interp {
     fn exec_inner(&mut self, s: &Stmt) -> R<Ctl> {
         match &s.kind {
             Kind::Let(n, e) => {
+                if self.top() && self.forced.remove(n) {
+                    return Ok(Ctl::Next); // уже обчислено на запит із іншого місця програми
+                }
+                if self.top() && self.pending.contains_key(n) && !self.flows.contains_key(n) {
+                    self.force(n)?;
+                    self.forced.remove(n);
+                    self.fire()?;
+                    return Ok(Ctl::Next);
+                }
                 let v = self.eval(e)?;
                 if self.top() {
-                    if self.syncs.contains_key(n) || self.flows.contains_key(n) {
+                    if self.synced.contains(n) || self.flows.contains_key(n) {
                         return Err(format!("'{}' уже оголошено", n));
                     }
                     self.set_global_with_meta(n.clone(), v);
@@ -226,6 +250,7 @@ impl Interp {
                 }
                 self.pure("змінювати виміри")?;
                 let v = self.eval(e)?;
+                self.force(n)?;
                 let m = self
                     .meta
                     .get_mut(n)
@@ -245,22 +270,13 @@ impl Interp {
             }
             Kind::Sync(n, e, ch) => {
                 self.only_top("sync")?;
-                if self.key.is_none() {
-                    return Err("для sync задайте спільний ключ у змінній середовища TRIA_KEY".into());
-                }
-                if let Some(c) = ch.iter().find(|c| !self.channels.contains_key(*c)) {
-                    return Err(format!("канал '{}' не оголошено", c));
-                }
                 if self.globals.contains_key(n) || self.flows.contains_key(n) {
                     return Err(format!("'{}' уже оголошено", n));
                 }
-                if let Some(o) = self.syncs.keys().find(|o| id16(o) == id16(n)) {
-                    return Err(format!("коди імен '{}' і '{}' збігаються, перейменуйте одне", o, n));
-                }
                 let v = self.eval(e)?;
+                self.sync_plugin()?.declare(n, &v, ch)?;
+                self.synced.insert(n.clone());
                 self.set_global_with_meta(n.clone(), v);
-                let m = SyncMeta { clock: 0, sender: 0, via: "local".into(), channels: ch.clone() };
-                self.syncs.insert(n.clone(), m);
             }
             Kind::Channel(n, kind, args) => {
                 self.only_top("channel")?;
@@ -271,17 +287,12 @@ impl Interp {
                         _ => return Err("параметри каналу мають бути текстом".into()),
                     }
                 }
-                let c: Box<dyn Channel> = match (kind.as_str(), a.len()) {
-                    ("udp", 1..) => Box::new(Udp::new(&a[0], &a[1..])?),
-                    ("sound", 2) => Box::new(Sound::new(&a[0], &a[1])),
-                    ("light", 2) => Box::new(Light::new(&a[0], &a[1])),
-                    ("udp", _) => return Err("udp(\"моя адреса\", \"адреса сусіда\", ...)".into()),
-                    ("sound" | "light", _) => return Err(format!("{}(\"файл передачі\", \"файл прийому\")", kind)),
-                    _ => return Err(format!("невідомий вид каналу '{}' (є: udp, sound, light)", kind)),
-                };
-                self.channels.insert(n.clone(), c);
+                self.sync_plugin()?.channel(n, kind, a)?;
             }
-            Kind::Device(e) => self.device = id16(&self.eval(e)?.to_string()),
+            Kind::Device(e) => {
+                let name = self.eval(e)?.to_string();
+                self.sync_plugin()?.device(&name);
+            }
             Kind::Fn(n, p, b) => {
                 self.only_top("fn")?;
                 self.fns.insert(n.clone(), Arc::new((p.clone(), b.clone())));
@@ -408,41 +419,33 @@ impl Interp {
         if self.flows.contains_key(n) {
             return Err(format!("'{}' є потоком (flow): він обчислюється сам", n));
         }
+        self.force(n)?;
         if !self.globals.contains_key(n) {
             return Err(format!("'{}' не оголошено, спершу let {} = ...", n, n));
         }
-        if let Some(m) = self.syncs.get(n) {
-            // Гібридний годинник: росте після кожного запису й переживає перезапуск
-            let clock = m.clock.saturating_add(1).max(unix().as_secs().min(u32::MAX as u64) as u32);
-            let p = Packet { name: id16(n), clock, sender: self.device, value: v.clone() };
-            let chans = m.channels.clone();
-            self.transmit(&p, &chans, None)?;
-            let m = self.syncs.get_mut(n).unwrap();
-            (m.clock, m.sender, m.via) = (clock, p.sender, "local".into());
+        if self.synced.contains(n) {
+            self.sync_plugin()?.write(n, &v)?;
         }
         self.set_global_with_meta(n.to_string(), v);
         self.fire()
     }
 
-    /// Канал, що відмовив, не заважає іншим; помилка лише тоді, коли не спрацював жоден.
-    fn transmit(&mut self, p: &Packet, chans: &[String], skip: Option<&str>) -> R<()> {
-        let data = seal(p, self.key.as_ref().ok_or("немає TRIA_KEY")?)?;
-        let (mut ok, mut errs) = (0, Vec::new());
-        for c in chans.iter().filter(|c| Some(c.as_str()) != skip) {
-            match self.channels.get_mut(c).unwrap().send(&data) {
-                Ok(t) => {
-                    ok += 1;
-                    if t > 0.0 {
-                        eprintln!("[{}] {} байтів, передача триватиме {:.1} с", c, data.len(), t);
-                    }
-                }
-                Err(e) => errs.push(format!("{}: {}", c, e)),
-            }
-        }
-        if ok == 0 && !errs.is_empty() {
-            return Err(format!("жоден канал не спрацював ({})", errs.join("; ")));
-        }
-        errs.iter().for_each(|e| eprintln!("[увага] {}", e));
+    fn sync_plugin(&mut self) -> R<&mut Box<dyn Plugin>> {
+        self.plugin.as_mut().ok_or("синхронізація вимкнена: ця збірка TRIA без плагіна sync".into())
+    }
+
+    /// Обчислює відкладений `let`, якщо він ще не обчислений.
+    fn force(&mut self, n: &str) -> R<()> {
+        let Some(e) = self.pending.remove(n) else { return Ok(()) };
+        self.flow_stack.push(n.to_string());
+        self.frames.push(vec![]);
+        self.sp.here.push(None);
+        let r = self.eval(&e);
+        self.sp.here.pop();
+        self.frames.pop();
+        self.flow_stack.pop();
+        self.set_global_with_meta(n.to_string(), r?);
+        self.forced.insert(n.to_string());
         Ok(())
     }
 
@@ -485,19 +488,12 @@ impl Interp {
         if !(0.0..=1e9).contains(&secs) {
             return Err("некоректний час для listen".into());
         }
-        let (start, mut beat) = (Instant::now(), None::<Instant>);
+        let start = Instant::now();
         loop {
-            if beat.is_none_or(|b| b.elapsed() > Duration::from_secs(1)) {
-                beat = Some(Instant::now());
-                self.repeat_states()?;
-            }
-            let names: Vec<String> = self.channels.keys().cloned().collect();
-            for c in names {
-                for raw in self.channels.get_mut(&c).unwrap().recv() {
-                    let Some(p) = open(&raw, self.key.as_deref().unwrap_or(b"")) else { continue };
-                    if self.key.is_some() {
-                        self.merge(p, &c)?;
-                    }
+            if let Some(p) = &mut self.plugin {
+                for (n, v) in p.poll()? {
+                    self.set_global_with_meta(n, v);
+                    self.fire()?;
                 }
             }
             if start.elapsed().as_secs_f64() >= secs {
@@ -507,53 +503,16 @@ impl Interp {
         }
     }
 
-    /// Живі канали щосекунди чують поточний стан, тож втрачені пакети не страшні.
-    fn repeat_states(&mut self) -> R<()> {
-        let mut todo = Vec::new();
-        for (n, m) in self.syncs.iter().filter(|(_, m)| m.clock > 0) {
-            let live: Vec<String> = m.channels.iter().filter(|c| self.channels[*c].live()).cloned().collect();
-            let value = self.globals[n].clone();
-            todo.push((Packet { name: id16(n), clock: m.clock, sender: m.sender, value }, live));
-        }
-        for (p, live) in todo {
-            if let Err(e) = self.transmit(&p, &live, None) {
-                eprintln!("[увага] {}", e);
-            }
-        }
-        Ok(())
-    }
-
-    /// CRDT-злиття (last-writer-wins): порядок, втрати й повтори не впливають на підсумок.
-    fn merge(&mut self, p: Packet, via: &str) -> R<()> {
-        let Some(n) = self.syncs.keys().find(|n| id16(n) == p.name).cloned() else { return Ok(()) };
-        let m = &self.syncs[&n];
-        if !m.channels.iter().any(|c| c == via) {
-            return Ok(());
-        }
-        let mine = (m.clock, m.sender, bytes_of(&self.globals[&n]));
-        if (p.clock, p.sender, bytes_of(&p.value)) <= mine {
-            return Ok(());
-        }
-        let chans = m.channels.clone();
-        // Ретрансляція: почуте в одному каналі йде в решту
-        if let Err(e) = self.transmit(&p, &chans, Some(via)) {
-            eprintln!("[увага] {}", e);
-        }
-        let m = self.syncs.get_mut(&n).unwrap();
-        (m.clock, m.sender, m.via) = (p.clock, p.sender, via.to_string());
-        self.set_global_with_meta(n, p.value);
-        self.fire()
-    }
-
     fn global(&mut self, n: &str) -> R<Value> {
+        self.force(n)?;
         if let Some(v) = self.globals.get(n) {
             self.sp.global_read(n);
             return Ok(v.clone());
         }
-        let Some(e) = self.flows.get(n).cloned() else { return Err(format!("'{}' не оголошено", n)) };
         if self.flow_stack.iter().any(|x| x == n) {
-            return Err(format!("потік '{}' залежить сам від себе", n));
+            return Err(format!("'{}' залежить сам від себе", n));
         }
+        let Some(e) = self.flows.get(n).cloned() else { return Err(format!("'{}' не оголошено", n)) };
         self.flow_stack.push(n.to_string());
         self.frames.push(vec![]);
         self.sp.here.push(None);
@@ -565,12 +524,13 @@ impl Interp {
     }
 
     fn eval_dim(&self, n: &str, d: &str) -> R<Value> {
-        if let Some(sm) = self.syncs.get(n) {
-            match d {
-                "time" => return Ok(Value::Int(sm.clock as i64)),
-                "from" => return Ok(Value::Str(format!("#{:04x}", sm.sender))),
-                "via" => return Ok(Value::Str(sm.via.clone())),
-                _ => {}
+        if self.synced.contains(n) {
+            let v = match &self.plugin {
+                Some(p) => p.dim(n, d),
+                None => self.plugin_dims.get(&(n.to_string(), d.to_string())).cloned(),
+            };
+            if let Some(v) = v {
+                return Ok(v);
             }
         }
         let Some(meta) = self.meta.get(n) else {
@@ -588,7 +548,7 @@ impl Interp {
                     "prev".into(),
                     "history".into(),
                 ];
-                if self.syncs.contains_key(n) {
+                if self.synced.contains(n) {
                     names.push("from".into());
                     names.push("via".into());
                 }
@@ -622,15 +582,37 @@ impl Interp {
                 },
             },
             Expr::If(c, a, b) => {
-                let c = self.eval(c)?;
-                let e = if truthy(&c)? { a } else { b };
-                self.eval(e)?
+                let v = self.eval(c)?;
+                if let Value::Maybe(l) = v {
+                    self.explode(e, c, l, a, b)?
+                } else {
+                    let e = if truthy(&v)? { a } else { b };
+                    self.eval(e)?
+                }
+            }
+            Expr::Burst(l) => {
+                let mut out = Vec::new();
+                for (c, v) in l {
+                    let c = self.eval(c)?;
+                    if truthy(&c)? {
+                        out.push(self.eval(v)?);
+                    }
+                }
+                Value::List(out)
             }
             Expr::Cell(None, n, ixs) if !self.is_here_cell(n) => {
                 let [Ix { axis: None, from, to: None }] = ixs.as_slice() else {
                     return Err(format!("'{}' не клітинка цього простору, тож індекс має бути один", n));
                 };
                 return self.eval(&Expr::Index(Box::new(Expr::Var(n.clone())), Box::new(from.clone())));
+            }
+            Expr::Cell(Some(sp), n, ixs) if self.sp.stack.is_empty() && ixs.iter().any(|i| i.to.is_some()) => {
+                let spec = self.spec(Some(sp), n, ixs)?;
+                let small = spec.total() <= 10_000_000;
+                match if small { self.fast(&spec)? } else { None } {
+                    Some(c) => Value::List(c.iter().flat_map(|(c, n)| c.values(*n)).collect()),
+                    None => Value::List(self.cells(spec.keys()?)?),
+                }
             }
             Expr::Cell(sp, n, ixs) => {
                 let (keys, many) = self.keys(sp.as_deref(), n, ixs)?;
@@ -642,6 +624,7 @@ impl Interp {
                 Value::List(self.cells(keys)?)
             }
             Expr::Dim(n, d) => {
+                self.force(n)?;
                 self.sp.global_read(n);
                 self.eval_dim(n, d)?
             }
@@ -692,6 +675,20 @@ impl Interp {
                 }
             }
             Expr::Call(n, a) => {
+                // Згортка області: числа не перетворюються на список значень
+                if let Some(Expr::Cell(Some(sp), c, ixs)) = a.first() {
+                    if fast::FOLDS.contains(&n.as_str()) && self.sp.stack.is_empty() && !self.fns.contains_key(n) {
+                        let spec = self.spec(Some(sp), c, ixs)?;
+                        if let Some(cols) = self.fast(&spec)? {
+                            let rest = self.args(&a[1..])?;
+                            return match (rest.as_slice(), n.as_str()) {
+                                ([], _) => fast::fold_cols(n, &cols),
+                                ([v], "count") => Ok(Value::Int(cols.iter().map(|(c, n)| c.count_eq(v, *n)).sum::<usize>() as i64)),
+                                _ => Err(format!("{}(): не ті аргументи", n)),
+                            };
+                        }
+                    }
+                }
                 let a = self.args(a)?;
                 self.call(n, a)?
             }
@@ -744,6 +741,7 @@ impl Interp {
         }
         Ok(match (n, a.as_slice()) {
             ("sum" | "avg" | "min" | "max" | "count" | "any" | "all", [Value::List(l)]) => fold(n, l)?,
+            ("count", [Value::List(l), x]) => Value::Int(l.iter().filter(|v| same(v, x)).count() as i64),
             ("join", [Value::List(l), Value::Str(s)]) => {
                 Value::Str(l.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(s))
             }
@@ -885,7 +883,7 @@ fn at(line: usize, m: String) -> String {
 }
 
 /// Згортання списку; nil (немає даних) пропускається.
-fn fold(n: &str, l: &[Value]) -> R<Value> {
+pub(crate) fn fold(n: &str, l: &[Value]) -> R<Value> {
     let l: Vec<&Value> = l.iter().filter(|v| **v != Value::Nil).collect();
     if n == "any" || n == "all" {
         for v in &l {
@@ -932,7 +930,7 @@ fn int_op(op: &str) -> Option<fn(i64, i64) -> Option<Value>> {
     })
 }
 
-fn unop(op: &str, v: &Value) -> R<Value> {
+pub(crate) fn unop(op: &str, v: &Value) -> R<Value> {
     lift1(v, &|v| match (op, v) {
         ("-", Value::Int(n)) => n.checked_neg().map(Value::Int).ok_or("переповнення".into()),
         ("-", Value::Float(f)) => Ok(Value::Float(-f)),
@@ -951,7 +949,7 @@ fn lift1(a: &Value, f: F1) -> R<Value> {
         v => f(v),
     }
 }
-fn lift2(a: &Value, b: &Value, f: F2) -> R<Value> {
+pub(crate) fn lift2(a: &Value, b: &Value, f: F2) -> R<Value> {
     match (a, b) {
         (Value::Maybe(x), Value::Maybe(y)) => {
             if x.len() * y.len() > MAX_STATES * 16 {
@@ -971,7 +969,10 @@ fn lift2(a: &Value, b: &Value, f: F2) -> R<Value> {
     }
 }
 
-fn binop(op: &str, a: &Value, b: &Value) -> R<Value> {
+pub(crate) fn same(a: &Value, b: &Value) -> bool {
+    matches!(binop("==", a, b), Ok(Value::Bool(true)))
+}
+pub(crate) fn binop(op: &str, a: &Value, b: &Value) -> R<Value> {
     use Value::*;
     let over = || "переповнення цілого числа".to_string();
     Ok(match (op, a, b) {
@@ -1055,8 +1056,13 @@ impl Interp {
         Ok(None)
     }
 
-    /// Перетворює індекси на точки. Діапазони перемножуються; true = результат є списком.
+    /// Точки за індексами; true = результат є списком.
     fn keys(&mut self, sp: Option<&str>, cell: &str, ixs: &[Ix]) -> R<(Vec<Key>, bool)> {
+        let s = self.spec(sp, cell, ixs)?;
+        Ok((s.keys()?, s.many))
+    }
+
+    fn spec(&mut self, sp: Option<&str>, cell: &str, ixs: &[Ix]) -> R<Spec> {
         let here = self.here().cloned();
         let (space, base) = match sp {
             Some(n) => {
@@ -1075,8 +1081,8 @@ impl Interp {
         if named != 0 && named != ixs.len() {
             return Err("або всі індекси з назвою осі, або жоден".into());
         }
-        let mut per: Vec<(usize, Vec<Coord>)> = Vec::new();
-        let (mut many, mut total, mut next) = (false, 1usize, 0);
+        let mut per: Vec<(usize, Span)> = Vec::new();
+        let (mut many, mut next) = (false, 0);
         for ix in ixs {
             let a = self.eval(&ix.from)?;
             let set = match &ix.to {
@@ -1085,21 +1091,18 @@ impl Interp {
                     let (Value::Int(a), Value::Int(b)) = (a, self.eval(e)?) else {
                         return Err("діапазон a..b потребує цілих чисел".into());
                     };
-                    if b.saturating_sub(a) >= 10_000_000 {
-                        return Err("завеликий діапазон".into());
-                    }
-                    (a..=b).map(Coord::Int).collect()
+                    Span::Range(a, if b < a { 0 } else { b.saturating_sub(a).saturating_add(1) as usize })
                 }
                 None => match a {
                     // Список координат розкладається по осях підряд
                     Value::List(l) if ix.axis.is_none() => {
                         for v in &l {
-                            per.push((next, vec![Coord::from(v)?]));
+                            per.push((next, Span::One(Coord::from(v)?)));
                             next += 1;
                         }
                         continue;
                     }
-                    v => vec![Coord::from(&v)?],
+                    v => Span::One(Coord::from(&v)?),
                 },
             };
             let at = match &ix.axis {
@@ -1107,33 +1110,15 @@ impl Interp {
                 None => next,
             };
             next += 1;
-            total = total.saturating_mul(set.len());
+            if named > 0 && per.iter().any(|p| p.0 == at) {
+                return Err("вісь вказана двічі".into());
+            }
             per.push((at, set));
         }
         if named == 0 && next != dims {
             return Err(format!("простір '{}' має {} вимірів, а вказано {}", space.name, dims, next));
         }
-        if total > 10_000_000 {
-            return Err("забагато точок за раз (понад 10 млн)".into());
-        }
-        let mut pts = vec![base.to_vec()];
-        for (at, set) in per {
-            if let [one] = set.as_slice() {
-                pts.iter_mut().for_each(|p| p[at] = one.clone());
-            } else {
-                pts = pts
-                    .iter()
-                    .flat_map(|p| {
-                        set.iter().map(move |c| {
-                            let mut q = p.clone();
-                            q[at] = c.clone();
-                            q
-                        })
-                    })
-                    .collect();
-            }
-        }
-        Ok((pts.into_iter().map(|p| (id, p.into())).collect(), many))
+        Ok(Spec { id, base, per, many })
     }
 
     fn neighbours(&mut self, diag: bool, cell: &str, ixs: &[Ix], names: &[String]) -> R<Vec<Key>> {
@@ -1185,6 +1170,9 @@ impl Interp {
 
     /// Багато точок за один раз. Велика область ділиться між ядрами процесора.
     fn cells(&mut self, keys: Vec<Key>) -> R<Vec<Value>> {
+        if let Some(k) = keys.first().filter(|_| self.sp.stack.is_empty()) {
+            self.prepare(k.0)?;
+        }
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
         if self.sp.stack.is_empty() && !self.sp.worker && cores > 1 {
             let todo: Vec<&Key> = keys.iter().filter(|k| !self.sp.known(k)).collect();
@@ -1192,16 +1180,18 @@ impl Interp {
                 self.sp.freeze();
                 let size = todo.len().div_ceil(cores);
                 let (globals, fns, flows, sp) = (&self.globals, &self.fns, &self.flows, &self.sp);
-                let (meta, syncs) = (&self.meta, &self.syncs);
+                let (meta, synced, dims) = (&self.meta, &self.synced, self.plugin_snapshot());
+                let dims = &dims;
                 let done = std::thread::scope(|sc| {
                     let hs: Vec<_> = todo
                         .chunks(size)
                         .map(|part| {
                             let run = move || {
-                                let mut w = Interp::new(None);
+                                let mut w = Interp::new();
                                 w.globals = globals.clone();
                                 w.meta = meta.clone();
-                                w.syncs = syncs.clone();
+                                w.synced = synced.clone();
+                                w.plugin_dims = dims.clone();
                                 w.fns = fns.clone();
                                 w.flows = flows.clone();
                                 w.sp = sp.for_worker();
@@ -1438,5 +1428,229 @@ impl Interp {
         self.sp.computed += 1;
         self.sp.memo.insert(k, v.clone());
         Ok(v)
+    }
+}
+
+#[derive(Clone)]
+enum Span {
+    One(Coord),
+    /// початок, довжина
+    Range(i64, usize),
+}
+
+/// Запитана область: правило, базова точка та розмах по осях.
+struct Spec {
+    id: usize,
+    base: Point,
+    per: Vec<(usize, Span)>,
+    many: bool,
+}
+impl Spec {
+    fn total(&self) -> usize {
+        self.per.iter().fold(1, |n, (_, s)| if let Span::Range(_, l) = s { n.saturating_mul(*l) } else { n })
+    }
+    fn keys(&self) -> R<Vec<Key>> {
+        if self.total() > 10_000_000 {
+            return Err("забагато точок за раз (понад 10 млн)".into());
+        }
+        let mut pts = vec![self.base.to_vec()];
+        for (at, set) in &self.per {
+            match set {
+                Span::One(c) => pts.iter_mut().for_each(|p| p[*at] = c.clone()),
+                Span::Range(a, n) => {
+                    pts = pts
+                        .iter()
+                        .flat_map(|p| {
+                            (0..*n as i64).map(move |i| {
+                                let mut q = p.clone();
+                                q[*at] = Coord::Int(a + i);
+                                q
+                            })
+                        })
+                        .collect()
+                }
+            }
+        }
+        Ok(pts.into_iter().map(|p| (self.id, p.into())).collect())
+    }
+    /// Область для швидкого рушія (осі мають іти по порядку).
+    fn region(&self) -> Option<Region> {
+        let (mut p, mut ext) = (self.base.to_vec(), Vec::new());
+        for (at, set) in &self.per {
+            match set {
+                Span::One(c) => p[*at] = c.clone(),
+                Span::Range(a, n) => {
+                    a.checked_add(*n as i64)?;
+                    p[*at] = Coord::Int(*a);
+                    ext.push((*at, *a, *n));
+                }
+            }
+        }
+        ext.is_sorted().then(|| Region::new(p, ext))
+    }
+}
+
+/// Усе, від чого залежить правило (разом із функціями та потоками).
+#[derive(Default)]
+struct Needs {
+    vars: HashSet<String>,
+    dims: HashSet<(String, String)>,
+    /// Правило дивиться на інші точки, тож області краще ділити крупно.
+    moves: bool,
+}
+
+impl Interp {
+    fn needs(&self, id: usize) -> Needs {
+        let (mut out, mut ids, mut names) = (Needs::default(), vec![id], Vec::<String>::new());
+        let mut seen = HashSet::from([id]);
+        loop {
+            let mut found: Vec<(Option<String>, String)> = Vec::new();
+            let mut visit = |e: &Expr| match e {
+                Expr::Var(n) | Expr::Call(n, _) => found.push((None, n.clone())),
+                Expr::Dim(n, d) => {
+                    out.dims.insert((n.clone(), d.clone()));
+                    found.push((None, n.clone()));
+                }
+                Expr::Cell(s, n, _) => {
+                    out.moves = true;
+                    found.push((s.clone(), n.clone()));
+                }
+                Expr::Near { name, .. } => {
+                    out.moves = true;
+                    found.push((None, name.clone()));
+                }
+                _ => {}
+            };
+            let space = if let Some(id) = ids.pop() {
+                let (s, e) = &self.sp.cells[id];
+                each_expr(e, &mut visit);
+                Some(s.clone())
+            } else if let Some(n) = names.pop() {
+                if let Some(f) = self.fns.get(&n) {
+                    crate::parser::each_in_block(&f.1, &mut visit);
+                }
+                if let Some(e) = self.flows.get(&n).or_else(|| self.pending.get(&n)) {
+                    each_expr(e, &mut visit);
+                }
+                None
+            } else {
+                return out;
+            };
+            for (s, n) in found {
+                let sp = match &s {
+                    Some(s) => self.sp.spaces.get(s).cloned(),
+                    None => space.clone(),
+                };
+                match sp.and_then(|s| s.cells.get(&n).copied()) {
+                    Some(c) => {
+                        if seen.insert(c) {
+                            ids.push(c);
+                        }
+                    }
+                    None => {
+                        if out.vars.insert(n.clone()) {
+                            names.push(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Перед входом у простір обчислює потрібні йому `let`.
+    fn prepare(&mut self, id: usize) -> R<()> {
+        if !self.pending.is_empty() {
+            for n in self.needs(id).vars {
+                self.force(&n)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plugin_snapshot(&self) -> HashMap<(String, String), Value> {
+        let mut out = HashMap::new();
+        if let Some(p) = &self.plugin {
+            for n in &self.synced {
+                for d in ["time", "from", "via"] {
+                    if let Some(v) = p.dim(n, d) {
+                        out.insert((n.clone(), d.to_string()), v);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Плоский векторний рушій. None = правило для нього заскладне, рахуємо звичайним шляхом.
+    fn fast(&mut self, spec: &Spec) -> R<Option<fast::Cols>> {
+        let total = spec.total();
+        if self.slow || !(4096..=100_000_000).contains(&total) || !self.sp.stack.is_empty() || self.sp.worker {
+            return Ok(None);
+        }
+        let Some(region) = spec.region() else { return Ok(None) };
+        self.prepare(spec.id)?;
+        let needs = self.needs(spec.id);
+        let mut dims = HashMap::new();
+        for (n, d) in needs.dims {
+            if let Ok(v) = self.eval_dim(&n, &d) {
+                dims.insert((n, d), v);
+            }
+        }
+        let w = fast::World { sp: &self.sp, globals: &self.globals, fns: &self.fns, dims: &dims };
+        let Some((cols, n)) = fast::run(&w, spec.id, region, needs.moves) else { return Ok(None) };
+        self.sp.computed += n;
+        self.fast_runs += 1;
+        Ok(Some(cols))
+    }
+
+    /// `if` із кількома можливими станами не обирає: він іде в усі гілки одразу.
+    /// У кожній гілці змінні з умови мають саме той стан, який туди привів.
+    fn explode(&mut self, whole: &Expr, cond: &Expr, l: Vec<(Value, f64)>, a: &Expr, b: &Expr) -> R<Value> {
+        let mut names = Vec::new();
+        each_expr(cond, &mut |e| {
+            if let Expr::Var(n) = e {
+                if !names.contains(n) {
+                    names.push(n.clone());
+                }
+            }
+        });
+        let mut worlds: Vec<(LocalScope, f64)> = vec![(vec![], 1.0)];
+        for n in names {
+            if let Value::Maybe(states) = self.eval(&Expr::Var(n.clone()))? {
+                if worlds.len() * states.len() > MAX_STATES {
+                    return Err("забагато комбінацій станів".into());
+                }
+                worlds = worlds
+                    .iter()
+                    .flat_map(|(w, p)| {
+                        let n = &n;
+                        states.iter().map(move |(v, q)| {
+                            let mut w = w.clone();
+                            w.push((n.clone(), v.clone()));
+                            (w, p * q)
+                        })
+                    })
+                    .collect();
+            }
+        }
+        let mut out = Vec::new();
+        let mut add = |v: Value, p: f64| match v {
+            Value::Maybe(l) => out.extend(l.into_iter().map(|(v, q)| (v, p * q))),
+            v => out.push((v, p)),
+        };
+        if worlds[0].0.is_empty() {
+            for (c, p) in l {
+                let e = if truthy(&c)? { a } else { b };
+                add(self.eval(e)?, p);
+            }
+        } else {
+            for (w, p) in worlds {
+                self.frames.last_mut().unwrap().push(w);
+                let r = self.eval(whole);
+                self.frames.last_mut().unwrap().pop();
+                add(r?, p);
+            }
+        }
+        Value::maybe(out)
     }
 }

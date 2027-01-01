@@ -1,4 +1,4 @@
-# TRIA Language Specification (v0.7)
+# TRIA Language Specification (v0.8)
 
 > **Audience:** Human developers and AI coding agents.
 > Read this specification to write valid, idiomatic, bug-free `.tria` programs on the first try.
@@ -36,7 +36,7 @@ tria repl                # Start interactive REPL
 - **Line-Oriented Statements:** **Exactly ONE statement per line.** Semicolons are NOT used. Writing `let a = 1 let b = 2` on one line is a syntax error.
 - **Identifiers:** Start with an alphabetic Unicode character or `_`, followed by alphanumeric Unicode characters or `_`. Cyrillic and other Unicode scripts are fully supported.
 - **Reserved Keywords:**
-  `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`, `space`
+  `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`, `space`, `burst`
 - **Literals:**
   - `int`: 64-bit signed integer (`0`, `42`, `-7`). Overflow raises a runtime error.
   - `float`: 64-bit IEEE-754 float (`3.14`, `0.5`).
@@ -90,6 +90,7 @@ primary     = INT | FLOAT | STR | "true" | "false" | "nil"
             | IDENT "." IDENT indexes
             | IDENT indexes
             | ( "near" | "around" ) "(" IDENT [ indexes ] { "," IDENT } ")"
+            | "burst" "{" expr ":" expr { "," expr ":" expr } "}"
             | "if" expr "{" expr "}" "else" ( "{" expr "}" | "if" ... )
             | "(" expr ")"
             | "[" [ expr_list ] "]"
@@ -209,7 +210,7 @@ print(chance(sum == 3))  # 0.5
 - `expect(m)`: Expected value $\mathbb{E}[m] = \sum v_i p_i$ (requires numeric states).
 - `entropy(m)`: Shannon entropy $H(m) = -\sum p_i \log_2(p_i)$ in bits (`0.0` for deterministic values).
 
-**Control-flow safety:** Using an unresolved `maybe` directly as the condition of `if` or `while` is a runtime error. Explicitly use `collapse(...)`, `likely(...)`, or `chance(...) > threshold`.
+**Control-flow safety:** Using an unresolved `maybe` as the condition of an `if` or `while` **statement** is a runtime error (an `if` **expression** explodes instead, see section 13). Explicitly use `collapse(...)`, `likely(...)`, or `chance(...) > threshold`.
 
 ---
 
@@ -258,6 +259,7 @@ a = 5   # prints: b changed to 10
 | `listen(sec)` | `num` | `nil` | Poll sync channels for `sec` seconds |
 | `sum avg min max` | `list` | `num \| nil` | Skip `nil`; empty list gives `0` for `sum`, `nil` otherwise |
 | `count any all` | `list` | `int` / `bool` | `count`: items that are neither `nil` nor `false` |
+| `count(list, v)` | `(list, any)` | `int` | Items equal to `v` |
 | `join(list, sep)` | `(list, text)` | `text` | Concatenate items |
 | `point(n, v)` | `(int, any)` | `list` | `n` copies of `v`, useful as a coordinate list |
 | `computed()` | none | `int` | How many space cells have been computed so far |
@@ -281,7 +283,7 @@ listen(1)
 
 1. **One statement per line.** Never put two statements on the same line (`let a = 1 let b = 2` is invalid).
 2. **No semicolons.** Do not terminate statements with `;`.
-3. **Declare before assigning.** `x = 1` fails unless `let x = ...` (or `sync x = ...`) was declared first.
+3. **Declare what you assign.** `x = 1` fails unless `let x = ...` (anywhere at top level) or an earlier `sync x = ...` exists.
 4. **Top-level declarations only.** `fn`, `flow`, `on`, `sync`, `channel` are only allowed at the top level (never nested inside functions or blocks).
 5. **Immutable `push`.** `push(xs, v)` returns a new list; write `xs = push(xs, v)`. For large numeric vectors, prefer `linspace(a, b, n)` or `zeros(n)` to avoid `O(N^2)` copying.
 6. **Strict booleans in conditions.** `if 1 {}` and `if ?{true: 1, false: 1} {}` are errors; conditions must evaluate to `bool`.
@@ -313,3 +315,30 @@ print(house.action[0..9, 0..9, 0..9])   # 1000 decisions
 - Evaluation is lazy: only requested points are computed. Max 10M points per request; dependency chains up to 10,000.
 - Rules are pure: no `print`, `collapse`, `now`, `listen`, or assignments to globals, cells or dimensions.
 - `if` inside a rule is an expression and needs `else`.
+- Folds over a region (`sum avg min max count any all`) accept up to 100M points and never build a list.
+- Regions of 4096+ points use the vector engine. It falls back to the ordinary path for `here`, multi-statement functions, `maybe` and ranges inside rules. Results are identical.
+
+---
+
+## 13. Explosive Evaluation
+
+**Order-free program.** Top-level `let`, `flow`, `fn` and `space` are visible everywhere. A `let` read before its line is computed on demand, once. Statements with effects (`print`, assignment, `listen`) still run in written order.
+
+**`burst`** evaluates every branch whose condition is `true` and returns a list of their values:
+
+```tria
+print(burst { 5 > 1: "a", 5 > 9: "b", true: "c" })   # [a, c]
+```
+
+**`if` over `maybe`** (expression form only) enters all branches and returns a `maybe`. Inside a branch, variables named in the condition hold exactly the state that led there:
+
+```tria
+let x = ?{1: 1, 10: 3}
+print(if x > 5 { x * 2 } else { x - 1 })   # ?{0: 25.0%, 20: 75.0%}
+```
+
+---
+
+## 14. Sync Plugin
+
+Sections 5 (`@from`, `@via`) and 10 are provided by the optional crate `tria-sync`. In a build with `--no-default-features`, `channel`, `sync` and `device` raise an error.

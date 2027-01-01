@@ -24,6 +24,8 @@ pub enum Expr {
     Index(Box<Expr>, Box<Expr>),
     /// Вираз-вибір: `if c { a } else { b }`.
     If(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `burst { умова: значення, ... }`: спрацьовують УСІ правдиві гілки, а не перша.
+    Burst(Vec<(Expr, Expr)>),
     /// `простір.клітинка[...]` або `ім'я[...]` (клітинка поточного простору чи список).
     Cell(Option<String>, String, Vec<Ix>),
     /// Сусіди: near (по одній осі) або around (з діагоналями).
@@ -71,7 +73,7 @@ pub enum Kind {
 const KEYWORDS: &[&str] = &[
     "let", "flow", "sync", "via", "channel", "device", "fn", "on", "if", "else", "while", "for", "in", "return",
     "break", "true", "false", "nil", "and", "or", "not",
-    "space",
+    "space", "burst",
 ];
 const SYMS: &[&str] = &[
     "==", "!=", "<=", ">=", "?{", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "{", "}", "[", "]", ",", ":", "@", "..", ".",
@@ -260,7 +262,7 @@ impl P {
             Tok::Id(s) => s.clone(),
             _ => String::new(),
         };
-        if KEYWORDS.contains(&word.as_str()) && !["true", "false", "nil", "not"].contains(&word.as_str()) {
+        if KEYWORDS.contains(&word.as_str()) && !["true", "false", "nil", "not", "burst"].contains(&word.as_str()) {
             self.next();
         }
         Ok(match word.as_str() {
@@ -495,7 +497,11 @@ impl P {
         if self.eat("[") {
             return Ok(Expr::List(self.list("]")?));
         }
-        if self.eat("?{") {
+        let burst = self.eat("burst");
+        if burst && !self.is("{") {
+            return self.err("очікувалось '{' після burst");
+        }
+        if self.eat("?{") || (burst && self.eat("{")) {
             let mut v = Vec::new();
             while !self.eat("}") {
                 let a = self.expr()?;
@@ -505,7 +511,7 @@ impl P {
                     self.want(",")?;
                 }
             }
-            return Ok(Expr::Maybe(v));
+            return Ok(if burst { Expr::Burst(v) } else { Expr::Maybe(v) });
         }
         if self.eat("if") {
             return self.if_expr();
@@ -549,5 +555,61 @@ impl P {
             return Ok(Expr::Dim(n, d));
         }
         Ok(Expr::Var(n))
+    }
+}
+
+/// Обходить вираз разом з усіма вкладеними.
+pub fn each_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    let ixs = |l: &Vec<Ix>, f: &mut dyn FnMut(&Expr)| {
+        for i in l {
+            each_expr(&i.from, f);
+            if let Some(t) = &i.to {
+                each_expr(t, f);
+            }
+        }
+    };
+    match e {
+        Expr::Lit(_) | Expr::Var(_) | Expr::Dim(..) => {}
+        Expr::List(l) | Expr::Call(_, l) => l.iter().for_each(|e| each_expr(e, f)),
+        Expr::Maybe(l) | Expr::Burst(l) => l.iter().for_each(|(a, b)| {
+            each_expr(a, f);
+            each_expr(b, f);
+        }),
+        Expr::Un(_, a) => each_expr(a, f),
+        Expr::Bin(_, a, b) | Expr::Index(a, b) => {
+            each_expr(a, f);
+            each_expr(b, f);
+        }
+        Expr::If(a, b, c) => [a, b, c].into_iter().for_each(|e| each_expr(e, f)),
+        Expr::Cell(_, _, l) | Expr::Near { ixs: l, .. } => ixs(l, f),
+    }
+}
+
+pub fn each_in_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+    for s in b.iter() {
+        match &s.kind {
+            Kind::Let(_, e) | Kind::Assign(_, e) | Kind::AssignDim(_, _, e) | Kind::Flow(_, e) | Kind::Sync(_, e, _)
+            | Kind::Device(e) | Kind::Return(Some(e)) | Kind::Expr(e) => each_expr(e, f),
+            Kind::Channel(_, _, l) => l.iter().for_each(|e| each_expr(e, f)),
+            Kind::Fn(_, _, b) | Kind::On(_, b) => each_in_block(b, f),
+            Kind::If(c, a, b) => {
+                each_expr(c, f);
+                each_in_block(a, f);
+                if let Some(b) = b {
+                    each_in_block(b, f);
+                }
+            }
+            Kind::While(c, b) | Kind::For(_, c, b) => {
+                each_expr(c, f);
+                each_in_block(b, f);
+            }
+            Kind::Space(_, _, l) => l.iter().for_each(|(_, e)| each_expr(e, f)),
+            Kind::Put(s, c, i, e) => {
+                each_expr(&Expr::Cell(Some(s.clone()), c.clone(), i.clone()), f);
+                each_expr(e, f);
+            }
+            Kind::Return(None) | Kind::Break => {}
+        }
     }
 }
