@@ -1,0 +1,248 @@
+//! Парсер нелінійної мови TRIA v0.2 (.tria -> TriaGraph).
+
+use std::collections::BTreeMap;
+
+use crate::ir::{CryptoConfig, Edge, NodeDef, NodeOp, TriaGraph, Value};
+
+pub fn parse_graph(source: &str) -> Result<TriaGraph, String> {
+    let mut space_name = String::new();
+    let mut in_crypto = false;
+    let mut crypto = CryptoConfig::default();
+    let mut nodes: BTreeMap<String, NodeDef> = BTreeMap::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut max_steps: usize = 256;
+
+    for (idx, raw) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.starts_with("space ") && line.ends_with('{') {
+            let inner = line["space ".len()..line.len() - 1].trim();
+            space_name = inner.trim_matches('"').to_string();
+            continue;
+        }
+        if line == "crypto {" {
+            in_crypto = true;
+            continue;
+        }
+        if line == "}" {
+            if in_crypto {
+                in_crypto = false;
+            }
+            continue;
+        }
+
+        if in_crypto {
+            let mut parts = line.splitn(2, char::is_whitespace);
+            let k = parts.next().unwrap_or("").trim();
+            let v = parts.next().unwrap_or("").trim();
+            match k {
+                "slot_ms" => {
+                    crypto.slot_ms = v
+                        .parse()
+                        .map_err(|_| format!("Рядок {}: некоректний slot_ms", line_no))?;
+                }
+                "max_drift_slots" => {
+                    crypto.max_drift_slots = v
+                        .parse()
+                        .map_err(|_| format!("Рядок {}: некоректний max_drift_slots", line_no))?;
+                }
+                "require_3d_lock" => {
+                    crypto.require_3d_lock = v == "true";
+                }
+                "max_steps" => {
+                    max_steps = v
+                        .parse()
+                        .map_err(|_| format!("Рядок {}: некоректний max_steps", line_no))?;
+                }
+                _ => return Err(format!("Рядок {}: невідома опція crypto '{}'", line_no, k)),
+            }
+            continue;
+        }
+
+        if line.starts_with("node ") {
+            let rest = line["node ".len()..].trim();
+            let mut split = rest.splitn(2, ':');
+            let name = split
+                .next()
+                .ok_or_else(|| format!("Рядок {}: очікувалось ім'я вузла", line_no))?
+                .trim()
+                .to_string();
+            let expr = split
+                .next()
+                .ok_or_else(|| format!("Рядок {}: очікувалось `:` після '{}'", line_no, name))?
+                .trim();
+            let op = parse_node_op(expr, line_no)?;
+            if nodes.contains_key(&name) {
+                return Err(format!("Рядок {}: дублікат вузла '{}'", line_no, name));
+            }
+            nodes.insert(name.clone(), NodeDef { name, op });
+            continue;
+        }
+
+        if line.contains("->") {
+            let chain: Vec<&str> = line.split("->").map(|s| s.trim()).collect();
+            if chain.len() < 2 {
+                return Err(format!("Рядок {}: некоректне ребро '{}'", line_no, line));
+            }
+            for w in chain.windows(2) {
+                edges.push(Edge {
+                    from: w[0].to_string(),
+                    to: w[1].to_string(),
+                });
+            }
+            continue;
+        }
+
+        return Err(format!("Рядок {}: невідома конструкція '{}'", line_no, line));
+    }
+
+    if space_name.is_empty() {
+        return Err("Відсутнє оголошення `space \"...\" { ... }`".into());
+    }
+
+    // Статична перевірка графу: усі ребра мають посилатися на оголошені вузли
+    for e in &edges {
+        if !nodes.contains_key(&e.from) {
+            return Err(format!("Ребро посилається на невідомий вузол '{}'", e.from));
+        }
+        if !nodes.contains_key(&e.to) {
+            return Err(format!("Ребро посилається на невідомий вузол '{}'", e.to));
+        }
+    }
+
+    Ok(TriaGraph {
+        space_name,
+        crypto,
+        nodes,
+        edges,
+        max_steps,
+    })
+}
+
+fn parse_node_op(expr: &str, line_no: usize) -> Result<NodeOp, String> {
+    let open = expr
+        .find('(')
+        .ok_or_else(|| format!("Рядок {}: очікувались дужки у '{}'", line_no, expr))?;
+    let close = expr
+        .rfind(')')
+        .ok_or_else(|| format!("Рядок {}: відсутня закриваюча дужка у '{}'", line_no, expr))?;
+    let op_name = expr[..open].trim();
+    let args = expr[open + 1..close].trim();
+
+    match op_name {
+        "const" => {
+            if args.starts_with('"') && args.ends_with('"') && args.len() >= 2 {
+                Ok(NodeOp::Const(Value::Str(args[1..args.len() - 1].to_string())))
+            } else if args == "true" || args == "false" {
+                Ok(NodeOp::Const(Value::Bool(args == "true")))
+            } else if let Ok(n) = args.parse::<i64>() {
+                Ok(NodeOp::Const(Value::Int(n)))
+            } else {
+                Err(format!("Рядок {}: некоректна константа '{}'", line_no, args))
+            }
+        }
+        "add" => Ok(NodeOp::Add),
+        "concat" => {
+            let sep = args.trim_matches('"').to_string();
+            Ok(NodeOp::Concat(sep))
+        }
+        "hash" => Ok(NodeOp::Hash),
+        "gate" => {
+            let mut require_non_empty = true;
+            let mut max_age_ms = 5_000u64;
+            for kv in split_args(args) {
+                if let Some((k, v)) = kv.split_once('=') {
+                    match k.trim() {
+                        "non_empty" => require_non_empty = v.trim() == "true",
+                        "max_age_ms" => {
+                            max_age_ms = v
+                                .trim()
+                                .parse()
+                                .map_err(|_| format!("Рядок {}: некоректний max_age_ms", line_no))?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(NodeOp::Gate {
+                require_non_empty,
+                max_age_ms,
+            })
+        }
+        "route" => {
+            let mut label = String::new();
+            let mut signed = false;
+            let mut latency_ms = 100u64;
+            let mut battery_cost = 10u64;
+            for (i, item) in split_args(args).into_iter().enumerate() {
+                if i == 0 && !item.contains('=') {
+                    label = item.trim().trim_matches('"').to_string();
+                } else if let Some((k, v)) = item.split_once('=') {
+                    match k.trim() {
+                        "label" => label = v.trim().trim_matches('"').to_string(),
+                        "signed" => signed = v.trim() == "true",
+                        "latency" => latency_ms = v.trim().parse().unwrap_or(100),
+                        "battery" => battery_cost = v.trim().parse().unwrap_or(10),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(NodeOp::Route {
+                label,
+                signed,
+                latency_ms,
+                battery_cost,
+            })
+        }
+        "select" => {
+            let mut weight_latency = 10u64;
+            let mut weight_battery = 5u64;
+            for kv in split_args(args) {
+                if let Some((k, v)) = kv.split_once('=') {
+                    match k.trim() {
+                        "w_latency" => weight_latency = v.trim().parse().unwrap_or(10),
+                        "w_battery" => weight_battery = v.trim().parse().unwrap_or(5),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(NodeOp::SelectMin {
+                weight_latency,
+                weight_battery,
+            })
+        }
+        "peer_emit" => Ok(NodeOp::PeerEmit),
+        "peer_recv" => Ok(NodeOp::PeerRecv),
+        "print" => Ok(NodeOp::Print),
+        _ => Err(format!("Рядок {}: невідомий примітив вузла '{}'", line_no, op_name)),
+    }
+}
+
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+            ',' if !in_quotes => {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}

@@ -1,0 +1,22 @@
+// TRIA v0.2 — Вбудований 3D-крипто зв'язок між пристроями (реальний UDP).
+// Пристрій А виконує LocalMsg -> NetOut (пакує у TR3D і шле по UDP),
+// Пристрій Б приймає NetIn -> Gate -> Show (перевіряє 3 виміри + слот + HMAC).
+space "ukraine.mesh" {
+  crypto {
+    slot_ms 2000
+    max_drift_slots 1
+    require_3d_lock true
+    max_steps 64
+  }
+
+  node Show     : print()
+  node Gate     : gate(non_empty=true, max_age_ms=5000)
+  node NetIn    : peer_recv()
+  node NetOut   : peer_emit()
+  node Digest   : hash()
+  node LocalMsg : const("Оповіщення: Пункт Незламності на Хрещатику 24 відкрито")
+
+  LocalMsg -> NetOut
+  LocalMsg -> Digest
+  NetIn -> Gate -> Show
+}

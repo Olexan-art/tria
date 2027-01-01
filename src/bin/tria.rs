@@ -1,19 +1,25 @@
-//! tria CLI — запуск і бенчмарк `.tria` програм (`fetch`, `sync`, `app_board`).
+//! tria CLI v0.2 — Мінімальна нелінійна мова з вбудованим 3D-крипто зв'язком між пристроями.
+//! Команди:
+//!   tria check     <file.tria>  — перевірка графу нелінійної програми
+//!   tria run       <file.tria>  — локальне нелінійне виконання графу
+//!   tria peer-demo <file.tria>  — живий тест 2 пристроїв по реальних UDP-сокетах у 3D-крипто
 
 use std::env;
 use std::fs;
-use std::path::Path;
 use std::process;
 
-use tria::lang::{parse_tria, Mode};
-use tria::runtime::{run_app_board, run_fetch, run_sync};
+use tria::crypto3d::Crypto3DContext;
+use tria::engine::execute_graph;
+use tria::fabric::PeerFabric;
+use tria::parser::parse_graph;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!("Використання:");
-        eprintln!("  tria check <file.tria>");
-        eprintln!("  tria run   <file.tria> [args...]");
+        eprintln!("  tria check     <file.tria>");
+        eprintln!("  tria run       <file.tria>");
+        eprintln!("  tria peer-demo <file.tria>");
         process::exit(1);
     }
 
@@ -23,76 +29,82 @@ fn main() {
         eprintln!("Помилка читання '{}': {}", file, e);
         process::exit(1);
     });
-    let prog = parse_tria(&src).unwrap_or_else(|e| {
-        eprintln!("Помилка синтаксису TRIA: {}", e);
+    let graph = parse_graph(&src).unwrap_or_else(|e| {
+        eprintln!("Помилка TRIA: {}", e);
         process::exit(1);
     });
 
-    if cmd == "check" {
-        println!("OK field={} mode={:?}", prog.name, prog.mode);
-        return;
-    }
+    match cmd {
+        "check" => {
+            println!(
+                "✅ TRIA v0.2 OK | space=\"{}\" | nodes={} | edges={} | 3D-slot={}ms",
+                graph.space_name,
+                graph.nodes.len(),
+                graph.edges.len(),
+                graph.crypto.slot_ms
+            );
+        }
+        "run" => {
+            let report = execute_graph(&graph, None).unwrap_or_else(|e| {
+                eprintln!("Помилка виконання: {}", e);
+                process::exit(1);
+            });
+            println!(
+                "▶ TRIA RUN space=\"{}\" (кроків={}, порядок активації: {})",
+                graph.space_name,
+                report.steps_executed,
+                report.activation_order.join(" → ")
+            );
+            for line in &report.prints {
+                println!("  {}", line);
+            }
+        }
+        "peer-demo" => {
+            let c_b = Crypto3DContext::new(
+                "ukraine-mesh-master-2027",
+                &graph.space_name,
+                "device-B",
+                graph.crypto.slot_ms,
+                graph.crypto.max_drift_slots,
+            );
+            let mut fab_b = PeerFabric::bind("127.0.0.1:0", vec![], c_b).unwrap();
 
-    if cmd == "run" {
-        match prog.mode {
-            Mode::Fetch => {
-                // Очікуємо: tria run fetch.tria <ep1,ep2,...> [cache_file] [iterations]
-                let eps_arg = args.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1:18081");
-                let endpoints: Vec<String> = eps_arg.split(',').map(|s| s.to_string()).collect();
-                let cache = args.get(4).map(|s| Path::new(s.as_str()));
-                let iters: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let c_a = Crypto3DContext::new(
+                "ukraine-mesh-master-2027",
+                &graph.space_name,
+                "device-A",
+                graph.crypto.slot_ms,
+                graph.crypto.max_drift_slots,
+            );
+            let mut fab_a = PeerFabric::bind("127.0.0.1:0", vec![fab_b.local_addr], c_a).unwrap();
 
-                let started = std::time::Instant::now();
-                let mut ok_cnt = 0usize;
-                let mut last_src = String::new();
-                for _ in 0..iters {
-                    match run_fetch(&prog, &endpoints, cache) {
-                        Ok(out) => {
-                            ok_cnt += 1;
-                            last_src = out.source_used;
-                        }
-                        Err(e) => {
-                            eprintln!("FETCH_ERR: {}", e);
-                        }
-                    }
-                }
-                let total_us = started.elapsed().as_micros();
-                println!(
-                    "TRIA_FETCH ok={}/{} total_us={} avg_us={} last_source={}",
-                    ok_cnt,
-                    iters,
-                    total_us,
-                    total_us / (iters.max(1) as u128),
-                    last_src
-                );
+            println!(
+                "▶ PEER-DEMO (Реальні UDP-сокети + 3D-крипто TR3D)\n  Device A: {} ──► Device B: {}",
+                fab_a.local_addr, fab_b.local_addr
+            );
+
+            let rep_a = execute_graph(&graph, Some(&mut fab_a)).unwrap();
+            println!(
+                "  [Device A] кроків={}, відправлено 3D-пакетів={}, порядок: {}",
+                rep_a.steps_executed,
+                rep_a.peer_emits,
+                rep_a.activation_order.join(" → ")
+            );
+
+            let rep_b = execute_graph(&graph, Some(&mut fab_b)).unwrap();
+            println!(
+                "  [Device B] кроків={}, прийнято 3D-пакетів={}, порядок: {}",
+                rep_b.steps_executed,
+                rep_b.peer_recvs,
+                rep_b.activation_order.join(" → ")
+            );
+            for line in &rep_b.prints {
+                println!("  ✅ [Device B ВИВІД] {}", line);
             }
-            Mode::Sync => {
-                let src_dir = Path::new(args.get(3).map(|s| s.as_str()).unwrap_or("./src_sync"));
-                let dst_dir = Path::new(args.get(4).map(|s| s.as_str()).unwrap_or("./dst_sync"));
-                let out = run_sync(&prog, src_dir, dst_dir).unwrap_or_else(|e| {
-                    eprintln!("SYNC_ERR: {}", e);
-                    process::exit(1);
-                });
-                println!(
-                    "TRIA_SYNC files={} updated={} chunks_tx={}/{} bytes_tx={} bytes_skipped={} blocked={} elapsed_us={}",
-                    out.files_scanned,
-                    out.files_updated,
-                    out.chunks_transferred,
-                    out.chunks_total,
-                    out.bytes_transferred,
-                    out.bytes_skipped,
-                    out.blocked_by_invariants,
-                    out.elapsed_us
-                );
-            }
-            Mode::AppBoard => {
-                let ops: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(100_000);
-                let out = run_app_board(&prog, ops);
-                println!(
-                    "TRIA_APP ops={} active={} rejected={} elapsed_us={}",
-                    out.ops_executed, out.active_items, out.rejected_by_invariants, out.elapsed_us
-                );
-            }
+        }
+        _ => {
+            eprintln!("Невідома команда '{}'", cmd);
+            process::exit(1);
         }
     }
 }

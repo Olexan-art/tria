@@ -1,0 +1,13 @@
+// TRIA v0.2 — Вибір маршруту без жодного if/else (Інваріанти + Потенціали).
+space "ukraine.routing" {
+  node Out       : print()
+  node Pick      : select(w_latency=10, w_battery=6)
+  node Rogue     : route("Фейковий вузол 1мс", signed=false, latency=1, battery=1)
+  node Neighbor  : route("Сусідський Wi-Fi Шлюз", signed=true, latency=45, battery=20)
+  node LocalCopy : route("Локальний Кеш (45 хв)", signed=true, latency=80, battery=5)
+
+  Rogue -> Pick
+  Neighbor -> Pick
+  LocalCopy -> Pick
+  Pick -> Out
+}

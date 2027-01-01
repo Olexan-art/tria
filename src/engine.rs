@@ -1,0 +1,218 @@
+//! Нелінійний data-driven виконавець графу TRIA v0.2.
+//! Порядок оголошення вузлів у файлі НЕ впливає на виконання:
+//! кожен вузол прокидається сам, щойно на його входи надійшли значення.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::fabric::{now_ms, PeerFabric};
+use crate::ir::{NodeOp, TriaGraph, Value};
+use crate::sha256::sha256;
+
+#[derive(Clone, Debug)]
+struct Signal {
+    value: Value,
+    written_ms: u64,
+    route_meta: Option<(bool, u64, u64)>, // (signed, latency_ms, battery_cost)
+}
+
+#[derive(Debug)]
+pub struct RunReport {
+    pub steps_executed: usize,
+    pub prints: Vec<String>,
+    pub activation_order: Vec<String>,
+    pub peer_emits: usize,
+    pub peer_recvs: usize,
+}
+
+pub fn execute_graph(
+    graph: &TriaGraph,
+    mut fabric: Option<&mut PeerFabric>,
+) -> Result<RunReport, String> {
+    // 1. Будуємо карту вхідних та вихідних ребер
+    let mut incoming_expected: BTreeMap<String, usize> = BTreeMap::new();
+    let mut outgoing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in graph.nodes.keys() {
+        incoming_expected.insert(name.clone(), 0);
+        outgoing.insert(name.clone(), Vec::new());
+    }
+    for e in &graph.edges {
+        *incoming_expected.get_mut(&e.to).unwrap() += 1;
+        outgoing.get_mut(&e.from).unwrap().push(e.to.clone());
+    }
+
+    // 2. Буфери вхідних сигналів та черга готових вузлів (нелінійний запуск!)
+    let mut inbox: BTreeMap<String, Vec<Signal>> = BTreeMap::new();
+    let mut ready: VecDeque<String> = VecDeque::new();
+    for (name, &deg) in &incoming_expected {
+        if deg == 0 {
+            ready.push_back(name.clone());
+        }
+    }
+
+    let mut steps_executed = 0usize;
+    let mut prints = Vec::new();
+    let mut activation_order = Vec::new();
+    let mut peer_emits = 0usize;
+    let mut peer_recvs = 0usize;
+
+    while let Some(node_name) = ready.pop_front() {
+        if steps_executed >= graph.max_steps {
+            return Err(format!("BUDGET_EXCEEDED: перевищено max_steps ({})", graph.max_steps));
+        }
+        steps_executed += 1;
+
+        let def = &graph.nodes[&node_name];
+        let inputs = inbox.remove(&node_name).unwrap_or_default();
+        let current_ms = now_ms();
+
+        let produced: Option<Signal> = match &def.op {
+            NodeOp::Const(v) => Some(Signal {
+                value: v.clone(),
+                written_ms: current_ms,
+                route_meta: None,
+            }),
+            NodeOp::Route {
+                label,
+                signed,
+                latency_ms,
+                battery_cost,
+            } => Some(Signal {
+                value: Value::Str(label.clone()),
+                written_ms: current_ms,
+                route_meta: Some((*signed, *latency_ms, *battery_cost)),
+            }),
+            NodeOp::Add => {
+                let mut sum = 0i64;
+                for s in &inputs {
+                    if let Value::Int(n) = s.value {
+                        sum = sum.saturating_add(n);
+                    }
+                }
+                Some(Signal {
+                    value: Value::Int(sum),
+                    written_ms: current_ms,
+                    route_meta: None,
+                })
+            }
+            NodeOp::Concat(sep) => {
+                let parts: Vec<String> = inputs.iter().map(|s| s.value.as_str_lossy()).collect();
+                Some(Signal {
+                    value: Value::Str(parts.join(sep)),
+                    written_ms: current_ms,
+                    route_meta: None,
+                })
+            }
+            NodeOp::Hash => {
+                let mut buf = Vec::new();
+                for s in &inputs {
+                    buf.extend_from_slice(&s.value.as_bytes());
+                }
+                let digest = sha256(&buf);
+                let hex: String = digest[..8].iter().map(|b| format!("{:02x}", b)).collect();
+                Some(Signal {
+                    value: Value::Str(format!("sha256:{}", hex)),
+                    written_ms: current_ms,
+                    route_meta: None,
+                })
+            }
+            NodeOp::Gate {
+                require_non_empty,
+                max_age_ms,
+            } => {
+                let mut passed = None;
+                for s in inputs {
+                    let age = current_ms.saturating_sub(s.written_ms);
+                    let empty = s.value.as_str_lossy().trim().is_empty();
+                    if age <= *max_age_ms && (!require_non_empty || !empty) {
+                        passed = Some(s);
+                        break;
+                    }
+                }
+                passed
+            }
+            NodeOp::SelectMin {
+                weight_latency,
+                weight_battery,
+            } => {
+                // Польовий вибір без if/else: фільтр Інваріантом (signed==true) + мінімум енергії
+                let mut best: Option<(u64, Signal)> = None;
+                for s in inputs {
+                    let (signed, lat, bat) = s.route_meta.unwrap_or((true, 100, 10));
+                    if !signed {
+                        continue; // Інваріант довіри відкидає непідписаний маршрут
+                    }
+                    let energy = weight_latency
+                        .saturating_mul(lat)
+                        .saturating_add(weight_battery.saturating_mul(bat));
+                    match &best {
+                        Some((e, _)) if energy >= *e => {}
+                        _ => best = Some((energy, s)),
+                    }
+                }
+                best.map(|(e, mut sig)| {
+                    sig.value = Value::Str(format!("{} (energy={})", sig.value.as_str_lossy(), e));
+                    sig
+                })
+            }
+            NodeOp::PeerEmit => {
+                if let Some(sig) = inputs.into_iter().next() {
+                    if let Some(fab) = fabric.as_deref_mut() {
+                        let sent = fab.emit_to_peers(&node_name, &sig.value.as_bytes())?;
+                        peer_emits += sent;
+                    }
+                    Some(sig)
+                } else {
+                    None
+                }
+            }
+            NodeOp::PeerRecv => {
+                if let Some(fab) = fabric.as_deref() {
+                    match fab.recv_from_peer() {
+                        Ok(Some((_from, w_ms, plain))) => {
+                            peer_recvs += 1;
+                            Some(Signal {
+                                value: Value::Str(String::from_utf8_lossy(&plain).to_string()),
+                                written_ms: w_ms,
+                                route_meta: None,
+                            })
+                        }
+                        Ok(None) => None,
+                        Err(e) => return Err(format!("PeerRecv крипто-відмова: {}", e)),
+                    }
+                } else {
+                    None
+                }
+            }
+            NodeOp::Print => {
+                for s in &inputs {
+                    let line = format!("[{}] {}", node_name, s.value.as_str_lossy());
+                    prints.push(line);
+                }
+                inputs.into_iter().next()
+            }
+        };
+
+        activation_order.push(node_name.clone());
+
+        // Проштовхуємо сигнал по всіх вихідних ребрах; прокидаємо вузли, що отримали всі входи
+        if let Some(sig) = produced {
+            if let Some(targets) = outgoing.get(&node_name) {
+                for dst in targets {
+                    let entry = inbox.entry(dst.clone()).or_default();
+                    entry.push(sig.clone());
+                    if entry.len() == incoming_expected[dst] {
+                        ready.push_back(dst.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(RunReport {
+        steps_executed,
+        prints,
+        activation_order,
+        peer_emits,
+        peer_recvs,
+    })
+}
