@@ -1,4 +1,4 @@
-# TRIA Language Specification (v0.9)
+# TRIA Language Specification (v0.10)
 
 > **Audience:** Human developers and AI coding agents.
 > Read this specification to write valid, idiomatic, bug-free `.tria` programs on the first try.
@@ -27,6 +27,16 @@ TRIA also includes reactive dataflow (`flow`, `on`) and optional multi-channel s
 tria run <file.tria>     # Execute a TRIA source file
 tria repl                # Start interactive REPL
 ```
+
+Limits (for `run` and `repl`), useful for code you did not write:
+
+| Flag | Effect |
+|---|---|
+| `--safe` | No sync plugin, so no network and no file access; 1024 MB and 60 s unless set explicitly |
+| `--mem MB` | Heap limit in megabytes |
+| `--time S` | Wall-clock limit in seconds |
+
+A program that exceeds a limit is stopped with exit code `3`. Ordinary errors give exit code `1`.
 
 ---
 
@@ -296,7 +306,8 @@ listen(1)
 2. **No semicolons.** Do not terminate statements with `;`.
 3. **Declare what you assign.** `x = 1` fails unless `let x = ...` (anywhere at top level) or an earlier `sync x = ...` exists.
 4. **Top-level declarations only.** `fn`, `flow`, `on`, `sync`, `channel` are only allowed at the top level (never nested inside functions or blocks).
-5. **Immutable `push`.** `push(xs, v)` returns a new list; write `xs = push(xs, v)`. For large numeric vectors, prefer `linspace(a, b, n)` or `zeros(n)` to avoid `O(N^2)` copying.
+5. **Immutable `push`.** `push(xs, v)` returns a new list; write `xs = push(xs, v)`. Inside a function this grows a local list in place. A top-level variable keeps its history, so there each `push` copies the list: build long lists in a function or with `map`.
+   Lists may be nested at most 1000 levels deep.
 6. **Strict booleans in conditions.** `if 1 {}` and `if ?{true: 1, false: 1} {}` are errors; conditions must evaluate to `bool`.
 7. **Read-only built-in dimensions.** Never assign to `x@time`, `x@ver`, `x@prev`, `x@history`, `x@dims`, `x@from`, or `x@via`.
 8. **Use `for i in range(a, b)` for tight loops.** It runs on a zero-allocation fast path in the runtime.
@@ -370,6 +381,8 @@ let total = [3, 1, 2]
 - An arrow `x => expr` is allowed only as the last argument of `map`, `filter`, `mark`, `permute`. It is not a value: it cannot be stored or passed to your own function.
 - The arrow variable hides any variable, axis or cell with the same name inside the body only.
 - **On `maybe`:** `map` transforms every state as a whole; `filter` conditions the distribution on the predicate and renormalizes (an error if nothing is left).
+
+**Automatic parallelism.** When `map`, `filter`, `mark` or `permute` runs longer than about 3 ms, the remaining items are spread over all CPU cores. Results always keep the input order. If the arrow changes a global variable, prints, uses randomness or time, reads a space, or fails, the parallel attempt is discarded and the work continues in written order, so the result is the same either way. For speed, keep arrows free of side effects.
 
 **Pitfall:** operators treat operands as independent, so `m + m` is two separate throws. Use `m |> map(x => x + x)` for the same throw twice.
 

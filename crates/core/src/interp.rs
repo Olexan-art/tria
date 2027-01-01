@@ -1,25 +1,31 @@
-//! Виконавець TRIA v0.9.
+//! Виконавець TRIA v0.10.
 use crate::codec::enc;
 use crate::fast::{self, Region};
-use crate::parser::{each_expr, Block, Expr, Ix, Kind, Stmt};
+use crate::parser::{each_expr, Block, Expr, Ix, Kind, Name, Stmt};
 use crate::plugin::Plugin;
 use crate::quant::{
     qadd, qdot, qget, qlen, qmax, qmean, qmin, qscale, qsum, QuantBlock4, QuantBlock8,
     MAX_QUANT_LEN,
 };
 use crate::quantum::{self, Reg};
-use crate::space::{Coord, Key, Point, Space, SpaceState};
-use crate::value::{Value, MAX_STATES};
+use crate::space::{Build, Coord, Key, Point, Space, SpaceState};
+use crate::value::{Value, MAX_DEPTH, MAX_STATES};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type R<T> = Result<T, String>;
-type LocalScope = Vec<(String, Value)>;
-pub(crate) type FnDef = Arc<(Vec<String>, Block)>;
+type LocalScope = Vec<(Name, Value)>;
+pub(crate) type FnDef = Arc<(Vec<Name>, Block)>;
+
+/// Спільна для потоків таблиця: копіюється лише тоді, коли її хтось міняє під час спільного читання.
+type Table<T> = Arc<HashMap<String, T, Build>>;
 
 const MAX_HISTORY: usize = 64;
+/// Стрілка, що вже працює довше, розходиться по ядрах процесора.
+const SPREAD_AFTER: Duration = Duration::from_millis(3);
 
 enum Ctl {
     Next,
@@ -65,11 +71,14 @@ impl VarMeta {
 }
 
 pub struct Interp {
-    globals: HashMap<String, Value>,
-    meta: HashMap<String, VarMeta>,
+    globals: Table<Value>,
+    meta: Table<VarMeta>,
     frames: Vec<Vec<LocalScope>>,
-    fns: HashMap<String, FnDef>,
-    flows: HashMap<String, Expr>,
+    /// Звільнені кадри й області: наступний виклик бере їх без виділення пам'яті.
+    spare_frames: Vec<Vec<LocalScope>>,
+    spare_scopes: Vec<LocalScope>,
+    fns: Table<FnDef>,
+    flows: Table<Expr>,
     flow_stack: Vec<String>,
     /// Синхронізація (необов'язкова).
     pub plugin: Option<Box<dyn Plugin>>,
@@ -88,6 +97,11 @@ pub struct Interp {
     pub slow: bool,
     /// Скільки областей порахував швидкий рушій.
     pub fast_runs: usize,
+    /// Some: це помічник, що рахує частину стрілки. Йому заборонено будь-які зміни назовні,
+    /// а прапорець каже зупинитися, бо інший помічник уже натрапив на таку зміну чи помилку.
+    abort: Option<Arc<AtomicBool>>,
+    /// Скільки разів стрілка розійшлася по ядрах.
+    pub spreads: usize,
     /// Якщо Some, print пише сюди (для тестів).
     pub capture: Option<Vec<String>>,
 }
@@ -121,11 +135,13 @@ impl Interp {
     pub fn new() -> Self {
         let t = unix().as_nanos() as u64 ^ ((std::process::id() as u64) << 32);
         Interp {
-            globals: HashMap::new(),
-            meta: HashMap::new(),
+            globals: Table::default(),
+            meta: Table::default(),
             frames: vec![vec![]],
-            fns: HashMap::new(),
-            flows: HashMap::new(),
+            spare_frames: vec![],
+            spare_scopes: vec![],
+            fns: Table::default(),
+            flows: Table::default(),
             flow_stack: vec![],
             plugin: None,
             synced: HashSet::new(),
@@ -139,6 +155,8 @@ impl Interp {
             sp: SpaceState::default(),
             slow: false,
             fast_runs: 0,
+            abort: None,
+            spreads: 0,
             capture: None,
         }
     }
@@ -151,14 +169,14 @@ impl Interp {
         for s in prog.iter() {
             match &s.kind {
                 Kind::Fn(n, p, b) => {
-                    self.fns.insert(n.clone(), Arc::new((p.clone(), b.clone())));
+                    Arc::make_mut(&mut self.fns).insert(n.clone(), Arc::new((p.clone(), b.clone())));
                 }
                 Kind::Flow(n, e) => {
-                    self.flows.insert(n.clone(), e.clone());
-                    self.meta.entry(n.clone()).or_insert_with(|| VarMeta::new(Value::Nil, now));
+                    Arc::make_mut(&mut self.flows).insert(n.clone(), e.clone());
+                    Arc::make_mut(&mut self.meta).entry(n.clone()).or_insert_with(|| VarMeta::new(Value::Nil, now));
                 }
-                Kind::Let(n, e) if !self.globals.contains_key(n) && !self.pending.contains_key(n) => {
-                    self.pending.insert(n.clone(), e.clone());
+                Kind::Let(n, e) if !self.globals.contains_key(&**n) && !self.pending.contains_key(&**n) => {
+                    self.pending.insert(n.to_string(), e.clone());
                 }
                 Kind::Space(n, axes, cells) => self.declare_space(n, axes, cells).map_err(|m| at(s.line, m))?,
                 _ => {}
@@ -193,8 +211,19 @@ impl Interp {
     fn block(&mut self, b: &Block, init: LocalScope) -> R<Ctl> {
         self.frames.last_mut().unwrap().push(init);
         let r = self.exec_stmts(b);
-        self.frames.last_mut().unwrap().pop();
+        if let Some(mut s) = self.frames.last_mut().unwrap().pop() {
+            s.clear();
+            self.spare_scopes.push(s);
+        }
         r
+    }
+
+    /// Помічник зупиняється, щойно паралельна спроба втратила сенс.
+    fn tick(&self) -> R<()> {
+        match &self.abort {
+            Some(a) if a.load(Ordering::Relaxed) => Err("зупинено".into()),
+            _ => Ok(()),
+        }
     }
 
     fn top(&self) -> bool {
@@ -208,33 +237,37 @@ impl Interp {
     fn set_global_with_meta(&mut self, n: String, v: Value) {
         let now = unix_ms();
         self.sp.global_changed(&n);
-        if let Some(old) = self.globals.insert(n.clone(), v.clone()) {
-            if let Some(m) = self.meta.get_mut(&n) {
+        let (globals, meta) = (Arc::make_mut(&mut self.globals), Arc::make_mut(&mut self.meta));
+        if let Some(slot) = globals.get_mut(&n) {
+            let old = std::mem::replace(slot, v.clone());
+            if let Some(m) = meta.get_mut(&n) {
                 m.record_write(old, v, now);
                 return;
             }
+        } else {
+            globals.insert(n.clone(), v.clone());
         }
-        self.meta.insert(n, VarMeta::new(v, now));
+        meta.insert(n, VarMeta::new(v, now));
     }
 
     fn exec_inner(&mut self, s: &Stmt) -> R<Ctl> {
         match &s.kind {
             Kind::Let(n, e) => {
-                if self.top() && self.forced.remove(n) {
+                if self.top() && self.forced.remove(&**n) {
                     return Ok(Ctl::Next); // уже обчислено на запит із іншого місця програми
                 }
-                if self.top() && self.pending.contains_key(n) && !self.flows.contains_key(n) {
+                if self.top() && self.pending.contains_key(&**n) && !self.flows.contains_key(&**n) {
                     self.force(n)?;
-                    self.forced.remove(n);
+                    self.forced.remove(&**n);
                     self.fire()?;
                     return Ok(Ctl::Next);
                 }
                 let v = self.eval(e)?;
                 if self.top() {
-                    if self.synced.contains(n) || self.flows.contains_key(n) {
+                    if self.synced.contains(&**n) || self.flows.contains_key(&**n) {
                         return Err(format!("'{}' уже оголошено", n));
                     }
-                    self.set_global_with_meta(n.clone(), v);
+                    self.set_global_with_meta(n.to_string(), v);
                     self.fire()?;
                 } else {
                     let cur = self.frames.last_mut().unwrap().last_mut().unwrap();
@@ -246,6 +279,9 @@ impl Interp {
                 }
             }
             Kind::Assign(n, e) => {
+                if self.push_in_place(n, e)? {
+                    return Ok(Ctl::Next);
+                }
                 let v = self.eval(e)?;
                 self.assign(n, v)?;
             }
@@ -256,8 +292,7 @@ impl Interp {
                 self.pure("змінювати виміри")?;
                 let v = self.eval(e)?;
                 self.force(n)?;
-                let m = self
-                    .meta
+                let m = Arc::make_mut(&mut self.meta)
                     .get_mut(n)
                     .ok_or_else(|| format!("'{}' не оголошено на верхньому рівні (виміри належать змінним/потокам)", n))?;
                 m.custom.insert(d.clone(), v);
@@ -270,8 +305,8 @@ impl Interp {
                 if self.globals.contains_key(n) {
                     return Err(format!("'{}' уже оголошено", n));
                 }
-                self.flows.insert(n.clone(), e.clone());
-                self.meta.entry(n.clone()).or_insert_with(|| VarMeta::new(Value::Nil, unix_ms()));
+                Arc::make_mut(&mut self.flows).insert(n.clone(), e.clone());
+                Arc::make_mut(&mut self.meta).entry(n.clone()).or_insert_with(|| VarMeta::new(Value::Nil, unix_ms()));
             }
             Kind::Sync(n, e, ch) => {
                 self.only_top("sync")?;
@@ -300,7 +335,7 @@ impl Interp {
             }
             Kind::Fn(n, p, b) => {
                 self.only_top("fn")?;
-                self.fns.insert(n.clone(), Arc::new((p.clone(), b.clone())));
+                Arc::make_mut(&mut self.fns).insert(n.clone(), Arc::new((p.clone(), b.clone())));
             }
             Kind::On(n, b) => {
                 self.only_top("on")?;
@@ -318,6 +353,9 @@ impl Interp {
             Kind::While(c, b) => {
                 self.frames.last_mut().unwrap().push(LocalScope::new());
                 let res = loop {
+                    if let Err(e) = self.tick() {
+                        break Err(e);
+                    }
                     let cond = match self.eval(c) {
                         Ok(v) => v,
                         Err(e) => break Err(e),
@@ -351,6 +389,10 @@ impl Interp {
                         self.frames.last_mut().unwrap().push(vec![(n.clone(), Value::Int(start))]);
                         let mut res = Ok(Ctl::Next);
                         for idx in start..end {
+                            if let Err(e) = self.tick() {
+                                res = Err(e);
+                                break;
+                            }
                             let scope = self.frames.last_mut().unwrap().last_mut().unwrap();
                             scope.truncate(1);
                             scope[0].1 = Value::Int(idx);
@@ -370,10 +412,10 @@ impl Interp {
                 let Value::List(l) = self.eval(e)? else { return Err("for працює зі списком".into()) };
                 self.frames.last_mut().unwrap().push(vec![(n.clone(), Value::Nil)]);
                 let mut res = Ok(Ctl::Next);
-                for v in l {
+                for v in l.iter() {
                     let scope = self.frames.last_mut().unwrap().last_mut().unwrap();
                     scope.truncate(1);
-                    scope[0].1 = v;
+                    scope[0].1 = v.clone();
                     match self.exec_stmts(b) {
                         Ok(Ctl::Break) => break,
                         Ok(Ctl::Next) => {}
@@ -415,7 +457,7 @@ impl Interp {
             .unwrap()
             .iter_mut()
             .rev()
-            .find_map(|s| s.iter_mut().rev().find(|(k, _)| k == n).map(|(_, val)| val))
+            .find_map(|s| s.iter_mut().rev().find(|(k, _)| **k == *n).map(|(_, val)| val))
         {
             *slot = v;
             return Ok(());
@@ -441,6 +483,9 @@ impl Interp {
 
     /// Обчислює відкладений `let`, якщо він ще не обчислений.
     fn force(&mut self, n: &str) -> R<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
         let Some(e) = self.pending.remove(n) else { return Ok(()) };
         self.flow_stack.push(n.to_string());
         self.frames.push(vec![]);
@@ -545,7 +590,7 @@ impl Interp {
             "time" => Ok(Value::Int(meta.written_ms as i64)),
             "ver" => Ok(Value::Int(meta.ver as i64)),
             "prev" => Ok(meta.prev.clone()),
-            "history" => Ok(Value::List(meta.history.iter().cloned().collect())),
+            "history" => Ok(Value::list(meta.history.iter().cloned().collect())),
             "dims" => {
                 let mut names: Vec<String> = vec![
                     "time".into(),
@@ -559,7 +604,7 @@ impl Interp {
                 }
                 names.extend(meta.custom.keys().cloned());
                 names.sort();
-                Ok(Value::List(names.into_iter().map(Value::Str).collect()))
+                Ok(Value::list(names.into_iter().map(Value::Str).collect()))
             }
             other => meta
                 .custom
@@ -570,6 +615,55 @@ impl Interp {
     }
 
     fn eval(&mut self, e: &Expr) -> R<Value> {
+        let v = self.eval_inner(e)?;
+        if matches!(v, Value::List(_)) && v.depth() > MAX_DEPTH {
+            return Err(format!("списки вкладені глибше ніж на {} рівнів", MAX_DEPTH));
+        }
+        Ok(v)
+    }
+
+    /// Локальна або глобальна змінна без копіювання. None: ім'я належить простору, потоку тощо.
+    fn peek_var(&self, n: &str) -> Option<(&Value, bool)> {
+        let local = self.frames.last()?.iter().rev().find_map(|s| s.iter().rev().find(|(k, _)| **k == *n));
+        if let Some((_, v)) = local {
+            return Some((v, true));
+        }
+        if self.here().is_some_and(|(s, _)| n == "here" || s.axis.contains_key(n) || s.cells.contains_key(n)) {
+            return None;
+        }
+        self.globals.get(n).map(|v| (v, false))
+    }
+
+    /// Вираз, обчислення якого точно нічого не змінює: лише змінні, числа та дії над ними.
+    fn plain(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Lit(_) => true,
+            Expr::Var(n) => self.peek_var(n).is_some(),
+            Expr::Un(_, a) => self.plain(a),
+            Expr::Bin(_, a, b) => self.plain(a) && self.plain(b),
+            _ => false,
+        }
+    }
+
+    /// `l = push(l, v)` для локальної змінної: список росте на місці, без копії.
+    fn push_in_place(&mut self, n: &str, e: &Expr) -> R<bool> {
+        let Expr::Call(f, a) = e else { return Ok(false) };
+        let [Expr::Var(m), v] = a.as_slice() else { return Ok(false) };
+        if f != "push" || m != n || self.fns.contains_key("push") || !matches!(self.peek_var(n), Some((Value::List(_), true))) {
+            return Ok(false);
+        }
+        let v = self.eval(v)?;
+        let scopes = self.frames.last_mut().unwrap().iter_mut().rev();
+        let slot = scopes.flat_map(|s| s.iter_mut().rev()).find(|(k, _)| **k == *n);
+        let Some((_, Value::List(l))) = slot else { return Ok(false) };
+        if v.depth() >= MAX_DEPTH {
+            return Err(format!("списки вкладені глибше ніж на {} рівнів", MAX_DEPTH));
+        }
+        Arc::make_mut(l).push(v);
+        Ok(true)
+    }
+
+    fn eval_inner(&mut self, e: &Expr) -> R<Value> {
         Ok(match e {
             Expr::Lit(v) => v.clone(),
             Expr::Var(n) => match self
@@ -578,7 +672,7 @@ impl Interp {
                 .unwrap()
                 .iter()
                 .rev()
-                .find_map(|s| s.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v))
+                .find_map(|s| s.iter().rev().find(|(k, _)| **k == **n).map(|(_, v)| v))
             {
                 Some(v) => v.clone(),
                 None => match self.here_var(n)? {
@@ -603,38 +697,48 @@ impl Interp {
                         out.push(self.eval(v)?);
                     }
                 }
-                Value::List(out)
+                Value::list(out)
             }
             Expr::Cell(None, n, ixs) if !self.is_here_cell(n) => {
                 let [Ix { axis: None, from, to: None }] = ixs.as_slice() else {
                     let n = n.split('#').next().unwrap_or(n);
                     return Err(format!("'{}' не клітинка цього простору, тож індекс має бути один", n));
                 };
+                // Один елемент береться прямо зі списку, сам список не копіюється
+                if self.plain(from) {
+                    if let Some((_, local)) = self.peek_var(n) {
+                        let i = self.eval(from)?;
+                        if !local {
+                            self.sp.global_read(n);
+                        }
+                        return index(self.peek_var(n).unwrap().0, &i);
+                    }
+                }
                 return self.eval(&Expr::Index(Box::new(Expr::Var(n.clone())), Box::new(from.clone())));
             }
             Expr::Cell(Some(sp), n, ixs) if self.sp.stack.is_empty() && ixs.iter().any(|i| i.to.is_some()) => {
                 let spec = self.spec(Some(sp), n, ixs)?;
                 let small = spec.total() <= 10_000_000;
                 match if small { self.fast(&spec)? } else { None } {
-                    Some(c) => Value::List(c.iter().flat_map(|(c, n)| c.values(*n)).collect()),
-                    None => Value::List(self.cells(spec.keys()?)?),
+                    Some(c) => Value::list(c.iter().flat_map(|(c, n)| c.values(*n)).collect()),
+                    None => Value::list(self.cells(spec.keys()?)?),
                 }
             }
             Expr::Cell(sp, n, ixs) => {
                 let (keys, many) = self.keys(sp.as_deref(), n, ixs)?;
                 let mut v = self.cells(keys)?;
-                if many { Value::List(v) } else { v.pop().unwrap() }
+                if many { Value::list(v) } else { v.pop().unwrap() }
             }
             Expr::Near { diag, name, ixs, axes } => {
                 let keys = self.neighbours(*diag, name, ixs, axes)?;
-                Value::List(self.cells(keys)?)
+                Value::list(self.cells(keys)?)
             }
             Expr::Dim(n, d) => {
                 self.force(n)?;
                 self.sp.global_read(n);
                 self.eval_dim(n, d)?
             }
-            Expr::List(l) => Value::List(self.args(l)?),
+            Expr::List(l) => Value::list(self.args(l)?),
             Expr::Maybe(l) => {
                 let mut o = Vec::new();
                 for (v, w) in l {
@@ -661,24 +765,16 @@ impl Interp {
             }
             Expr::Bin(op, a, b) => {
                 let (a, b) = (self.eval(a)?, self.eval(b)?);
+                if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
+                    if let Some(v) = quick_int(op, *x, *y) {
+                        return Ok(v);
+                    }
+                }
                 lift2(&a, &b, &|a, b| binop(op, a, b))?
             }
             Expr::Index(l, i) => {
                 let (l, i) = (self.eval(l)?, self.eval(i)?);
-                match (l, i) {
-                    (Value::List(l), Value::Int(i)) => {
-                        let n = l.len();
-                        usize::try_from(i)
-                            .ok()
-                            .and_then(|idx| l.into_iter().nth(idx))
-                            .ok_or(format!("немає елемента {} (довжина {})", i, n))?
-                    }
-                    (Value::Quant(b), Value::Int(i)) => {
-                        let idx = usize::try_from(i).map_err(|_| format!("від'ємний індекс {}", i))?;
-                        Value::Float(qget(&b, idx)?)
-                    }
-                    _ => return Err("індекс: список[ціле] або quant[ціле]".into()),
-                }
+                index(&l, &i)?
             }
             Expr::Each(op, src, var, body) => {
                 let src = self.eval(src)?;
@@ -710,27 +806,107 @@ impl Interp {
 
     /// Значення стрілки для `v` (її змінна лежить у верхньому scope).
     fn arrow(&mut self, body: &Expr, v: Value) -> R<Value> {
+        self.tick()?;
         self.frames.last_mut().unwrap().last_mut().unwrap()[0].1 = v;
         self.eval(body)
     }
 
-    fn each(&mut self, op: &str, src: Value, body: &Expr) -> R<Value> {
-        match (op, src) {
-            ("map", Value::List(l)) => Ok(Value::List(l.into_iter().map(|v| self.arrow(body, v)).collect::<R<_>>()?)),
-            ("filter", Value::List(l)) => {
-                let mut out = Vec::new();
-                for v in l {
-                    if truthy(&self.arrow(body, v.clone())?)? {
-                        out.push(v);
+    /// Стрілка для всіх `n` входів; результати завжди в порядку входів.
+    /// Довга робота сама розходиться по ядрах, якщо стрілка нічого не змінює назовні.
+    fn arrows(&mut self, body: &Expr, n: usize, item: &(dyn Fn(usize) -> Value + Sync)) -> R<Vec<Value>> {
+        let mut out = Vec::with_capacity(n);
+        let start = Instant::now();
+        let mut may = self.abort.is_none() && self.sp.stack.is_empty() && !self.sp.worker && !self.slow;
+        while out.len() < n {
+            let i = out.len();
+            if may && i > 0 && n - i > 1 && (i < 16 || i % 16 == 0) {
+                let t = start.elapsed();
+                if t > SPREAD_AFTER && t.mul_f64((n - i) as f64 / i as f64) > SPREAD_AFTER {
+                    may = false;
+                    if let Some(rest) = self.spread(body, i, n, item) {
+                        out.extend(rest);
+                        break;
                     }
                 }
-                Ok(Value::List(out))
+            }
+            out.push(self.arrow(body, item(i))?);
+        }
+        Ok(out)
+    }
+
+    /// Рахує входи `from..n` кількома помічниками. None: стрілка змінює щось назовні, читає простір
+    /// або помиляється; тоді результати відкидаються, а робота йде звичайним порядком.
+    /// Частини роздаються за зростанням, тож перша така зміна завжди буде знайдена.
+    fn spread(&mut self, body: &Expr, from: usize, n: usize, item: &(dyn Fn(usize) -> Value + Sync)) -> Option<Vec<Value>> {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(n - from);
+        if cores < 2 {
+            return None;
+        }
+        let (abort, next) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(from));
+        let size = (n - from).div_ceil(cores * 8);
+        let dims = self.plugin_snapshot();
+        let (me, abort, next, dims) = (Shared::of(self), &abort, &next, &dims);
+        let (me, depth) = (&me, self.depth);
+        let parts = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..cores)
+                .map(|_| {
+                    let run = move || {
+                        let mut w = me.worker();
+                        w.plugin_dims = dims.clone();
+                        w.depth = depth;
+                        w.abort = Some(abort.clone());
+                        let mut done = Vec::new();
+                        loop {
+                            let a = next.fetch_add(size, Ordering::Relaxed);
+                            if a >= n {
+                                return Some(done);
+                            }
+                            let part: R<Vec<Value>> = (a..(a + size).min(n)).map(|i| w.arrow(body, item(i))).collect();
+                            match part {
+                                Ok(p) => done.push((a, p)),
+                                Err(_) => {
+                                    abort.store(true, Ordering::Relaxed);
+                                    return None;
+                                }
+                            }
+                        }
+                    };
+                    let h = std::thread::Builder::new().stack_size(512 << 20).spawn_scoped(sc, run);
+                    if h.is_err() {
+                        abort.store(true, Ordering::Relaxed);
+                    }
+                    h
+                })
+                .collect();
+            // Дочекатися всіх, навіть якщо хтось уже відмовився
+            let all: Vec<_> = hs.into_iter().map(|h| h.ok().and_then(|h| h.join().ok()).flatten()).collect();
+            all.into_iter().collect::<Option<Vec<_>>>()
+        })?;
+        let mut parts: Vec<(usize, Vec<Value>)> = parts.into_iter().flatten().collect();
+        parts.sort_by_key(|p| p.0);
+        self.spreads += 1;
+        Some(parts.into_iter().flat_map(|p| p.1).collect())
+    }
+
+    fn each(&mut self, op: &str, src: Value, body: &Expr) -> R<Value> {
+        match (op, src) {
+            ("map", Value::List(l)) => Ok(Value::list(self.arrows(body, l.len(), &|i| l[i].clone())?)),
+            ("filter", Value::List(l)) => {
+                let keep = self.arrows(body, l.len(), &|i| l[i].clone())?;
+                let mut out = Vec::new();
+                for (v, k) in l.iter().zip(&keep) {
+                    if truthy(k)? {
+                        out.push(v.clone());
+                    }
+                }
+                Ok(Value::list(out))
             }
             // Кожен стан обробляється цілим, тому зв'язок між його частинами не губиться
             ("map", Value::Maybe(l)) => {
                 let mut out = Vec::new();
-                for (v, p) in l {
-                    match self.arrow(body, v)? {
+                let to = self.arrows(body, l.len(), &|i| l[i].0.clone())?;
+                for (v, (_, p)) in to.into_iter().zip(l) {
+                    match v {
                         Value::Maybe(m) => out.extend(m.into_iter().map(|(v, q)| (v, p * q))),
                         v => out.push((v, p)),
                     }
@@ -740,8 +916,9 @@ impl Interp {
             // Умовна ймовірність: лишаються стани, сумісні з умовою
             ("filter", Value::Maybe(l)) => {
                 let mut out = Vec::new();
-                for (v, p) in l {
-                    if truthy(&self.arrow(body, v.clone())?)? {
+                let keep = self.arrows(body, l.len(), &|i| l[i].0.clone())?;
+                for ((v, p), k) in l.into_iter().zip(&keep) {
+                    if truthy(k)? {
                         out.push((v, p));
                     }
                 }
@@ -751,11 +928,13 @@ impl Interp {
                 Value::maybe(out)
             }
             ("mark", Value::Qubits(mut r)) => {
-                Arc::make_mut(&mut r).mark(|i| truthy(&self.arrow(body, Value::Int(i))?))?;
+                let hit = self.arrows(body, r.amps().len(), &|i| Value::Int(i as i64))?;
+                Arc::make_mut(&mut r).mark(|i| truthy(&hit[i as usize]))?;
                 Ok(Value::Qubits(r))
             }
             ("permute", Value::Qubits(mut r)) => {
-                Arc::make_mut(&mut r).permute(|i| self.arrow(body, Value::Int(i)))?;
+                let to = self.arrows(body, r.amps().len(), &|i| Value::Int(i as i64))?;
+                Arc::make_mut(&mut r).permute(|i| Ok(to[i as usize].clone()))?;
                 Ok(Value::Qubits(r))
             }
             (op, v) => Err(format!("{}() не працює з {}", op, v.type_name())),
@@ -786,16 +965,21 @@ impl Interp {
             if self.depth >= 2000 {
                 return Err("завелика глибина рекурсії".into());
             }
+            self.tick()?;
             self.depth += 1;
-            self.frames.push(vec![]);
-            let mut scope = LocalScope::with_capacity(ps.len());
+            let frame = self.spare_frames.pop().unwrap_or_default();
+            self.frames.push(frame);
+            let mut scope = self.spare_scopes.pop().unwrap_or_default();
             for (p, v) in ps.iter().zip(a) {
                 scope.push((p.clone(), v));
             }
             self.sp.here.push(None);
             let r = self.block(b, scope);
             self.sp.here.pop();
-            self.frames.pop();
+            if let Some(mut f) = self.frames.pop() {
+                f.clear();
+                self.spare_frames.push(f);
+            }
             self.depth -= 1;
             return match r? {
                 Ctl::Return(v) => Ok(v),
@@ -803,7 +987,9 @@ impl Interp {
                 Ctl::Break => Err("break поза циклом".into()),
             };
         }
-        if ["print", "listen", "collapse", "seed", "now", "now_ms", "measure", "observe"].contains(&n) {
+        if ["print", "listen", "collapse", "seed", "now", "now_ms", "measure", "observe"].contains(&n)
+            || (n == "computed" && self.abort.is_some())
+        {
             self.pure(&format!("викликати {}()", n))?;
         }
         if quantum::is_gate(n) {
@@ -815,7 +1001,7 @@ impl Interp {
             ("join", [Value::List(l), Value::Str(s)]) => {
                 Value::Str(l.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(s))
             }
-            ("point", [Value::Int(k), v]) if (0..=10_000).contains(k) => Value::List(vec![v.clone(); *k as usize]),
+            ("point", [Value::Int(k), v]) if (0..=10_000).contains(k) => Value::list(vec![v.clone(); *k as usize]),
             ("computed", []) => Value::Int(self.sp.computed as i64),
             ("print", a) => {
                 let s = a.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
@@ -837,21 +1023,21 @@ impl Interp {
             ("size", [v]) => Value::Int(bytes_of(v).len() as i64),
             ("push", [Value::List(l), v]) => {
                 let mut l = l.clone();
-                l.push(v.clone());
+                Arc::make_mut(&mut l).push(v.clone());
                 Value::List(l)
             }
             ("range", [Value::Int(a), Value::Int(b)]) => {
                 if b.saturating_sub(*a) > 10_000_000 {
                     return Err("завеликий range".into());
                 }
-                Value::List((*a..*b).map(Value::Int).collect())
+                Value::list((*a..*b).map(Value::Int).collect())
             }
             ("zeros", [Value::Int(n)]) => {
                 let n = usize::try_from(*n).map_err(|_| "zeros(): розмір >= 0")?;
                 if n > MAX_QUANT_LEN {
                     return Err("zeros(): перевищено ліміт довжини (65536)".into());
                 }
-                Value::List(vec![Value::Float(0.0); n])
+                Value::list(vec![Value::Float(0.0); n])
             }
             ("linspace", [a, b, Value::Int(n)]) => {
                 let (a, b) = (a.num()?, b.num()?);
@@ -860,12 +1046,12 @@ impl Interp {
                     return Err("linspace(): перевищено ліміт довжини (65536)".into());
                 }
                 if n == 0 {
-                    Value::List(vec![])
+                    Value::list(vec![])
                 } else if n == 1 {
-                    Value::List(vec![Value::Float(a)])
+                    Value::list(vec![Value::Float(a)])
                 } else {
                     let step = (b - a) / ((n - 1) as f64);
-                    Value::List((0..n).map(|i| Value::Float(a + step * (i as f64))).collect())
+                    Value::list((0..n).map(|i| Value::Float(a + step * (i as f64))).collect())
                 }
             }
             ("pi", []) => Value::Float(std::f64::consts::PI),
@@ -892,14 +1078,14 @@ impl Interp {
             ("qubits", [Value::Int(n), Value::Int(k)]) => Value::Qubits(Reg::new(*n, *k)?.into()),
             ("len", [Value::Qubits(r)]) => Value::Int(r.qubits() as i64),
             ("amps", [Value::Qubits(r)]) => {
-                Value::List(r.amps().iter().map(|a| Value::List(vec![Value::Float(a.0), Value::Float(a.1)])).collect())
+                Value::list(r.amps().iter().map(|a| Value::list(vec![Value::Float(a.0), Value::Float(a.1)])).collect())
             }
             ("outcomes", [Value::Qubits(r)]) => r.outcomes(None)?,
             ("outcomes", [Value::Qubits(r), Value::List(l)]) => r.outcomes(Some(l))?,
             ("measure", [Value::Qubits(r)]) => Value::Int(r.sample(self.random())),
             ("observe", [Value::Qubits(r), q]) => {
                 let (bit, after) = r.observe(q, self.random())?;
-                Value::List(vec![Value::Int(bit), Value::Qubits(after.into())])
+                Value::list(vec![Value::Int(bit), Value::Qubits(after.into())])
             }
             ("entanglement", [Value::Qubits(r), q]) => Value::Float(r.entanglement(q)?),
             ("map" | "filter" | "mark" | "permute", _) => return Err(format!("{}(значення, x => вираз): потрібна стрілка", n)),
@@ -923,7 +1109,7 @@ impl Interp {
                 let f = QuantBlock8::from_bytes(b)
                     .map(|q| q.decode())
                     .or_else(|_| QuantBlock4::from_bytes(b).map(|q| q.decode()))?;
-                Value::List(f.into_iter().map(|x| Value::Float(x as f64)).collect())
+                Value::list(f.into_iter().map(|x| Value::Float(x as f64)).collect())
             }
             ("qdot", [Value::Quant(a), Value::Quant(b)]) => Value::Float(qdot(a, b)?),
             ("qsum", [Value::Quant(b)]) => Value::Float(qsum(b)?),
@@ -982,6 +1168,69 @@ impl Interp {
             _ => return Err(format!("функції '{}' немає", n)),
         })
     }
+}
+
+/// Незмінне під час паралельної роботи: помічники читають ті самі таблиці, нічого не копіюючи.
+struct Shared {
+    globals: Table<Value>,
+    meta: Table<VarMeta>,
+    fns: Table<FnDef>,
+    flows: Table<Expr>,
+    synced: HashSet<String>,
+    frame: Vec<LocalScope>,
+}
+impl Shared {
+    fn of(i: &Interp) -> Self {
+        Shared {
+            globals: i.globals.clone(),
+            meta: i.meta.clone(),
+            fns: i.fns.clone(),
+            flows: i.flows.clone(),
+            synced: i.synced.clone(),
+            frame: i.frames.last().cloned().unwrap_or_default(),
+        }
+    }
+    fn worker(&self) -> Interp {
+        let mut w = Interp::new();
+        w.globals = self.globals.clone();
+        w.meta = self.meta.clone();
+        w.fns = self.fns.clone();
+        w.flows = self.flows.clone();
+        w.synced = self.synced.clone();
+        w.frames = vec![self.frame.clone()];
+        w
+    }
+}
+
+fn index(l: &Value, i: &Value) -> R<Value> {
+    match (l, i) {
+        (Value::List(l), Value::Int(i)) => {
+            let v = usize::try_from(*i).ok().and_then(|k| l.get(k));
+            v.cloned().ok_or_else(|| format!("немає елемента {} (довжина {})", i, l.len()))
+        }
+        (Value::Quant(b), Value::Int(i)) => {
+            let idx = usize::try_from(*i).map_err(|_| format!("від'ємний індекс {}", i))?;
+            Ok(Value::Float(qget(b, idx)?))
+        }
+        _ => Err("індекс: список[ціле] або quant[ціле]".into()),
+    }
+}
+
+/// Дія над двома цілими без проміжних викликів. None: звичайний шлях (ділення, переповнення).
+fn quick_int(op: &str, a: i64, b: i64) -> Option<Value> {
+    Some(match op.as_bytes() {
+        b"+" => Value::Int(a.checked_add(b)?),
+        b"-" => Value::Int(a.checked_sub(b)?),
+        b"*" => Value::Int(a.checked_mul(b)?),
+        b"%" => Value::Int(a.checked_rem(b)?),
+        b"<" => Value::Bool(a < b),
+        b">" => Value::Bool(a > b),
+        b"<=" => Value::Bool(a <= b),
+        b">=" => Value::Bool(a >= b),
+        b"==" => Value::Bool(a == b),
+        b"!=" => Value::Bool(a != b),
+        _ => return None,
+    })
 }
 
 fn at(line: usize, m: String) -> String {
@@ -1090,7 +1339,7 @@ pub(crate) fn binop(op: &str, a: &Value, b: &Value) -> R<Value> {
             Bool(eq == (op == "=="))
         }
         ("+", Str(_), _) | ("+", _, Str(_)) => Str(format!("{}{}", a, b)),
-        ("+", List(x), List(y)) => List(x.iter().chain(y).cloned().collect()),
+        ("+", List(x), List(y)) => Value::list(x.iter().chain(y.iter()).cloned().collect()),
         ("+", Quant(x), Quant(y)) => Quant(qadd(x, y)?),
         ("*", Quant(x), Int(_) | Float(_)) => Quant(qscale(x, b.num()?)?),
         ("*", Int(_) | Float(_), Quant(y)) => Quant(qscale(y, a.num()?)?),
@@ -1128,7 +1377,7 @@ pub(crate) fn binop(op: &str, a: &Value, b: &Value) -> R<Value> {
 // ---------- Простір ----------
 impl Interp {
     fn pure(&self, what: &str) -> R<()> {
-        if self.sp.stack.is_empty() { Ok(()) } else { Err(format!("правило простору не може {}", what)) }
+        if self.sp.stack.is_empty() && self.abort.is_none() { Ok(()) } else { Err(format!("правило простору не може {}", what)) }
     }
 
     fn declare_space(&mut self, n: &str, axes: &[(String, Option<usize>)], cells: &[(String, Expr)]) -> R<()> {
@@ -1153,7 +1402,7 @@ impl Interp {
             return Ok(Some(p[i].value()));
         }
         if n == "here" {
-            return Ok(Some(Value::List(p.iter().map(|c| c.value()).collect())));
+            return Ok(Some(Value::list(p.iter().map(|c| c.value()).collect())));
         }
         if let Some(&id) = s.cells.get(n) {
             let k = (id, p.clone());
@@ -1202,7 +1451,7 @@ impl Interp {
                 None => match a {
                     // Список координат розкладається по осях підряд
                     Value::List(l) if ix.axis.is_none() => {
-                        for v in &l {
+                        for v in l.iter() {
                             per.push((next, Span::One(Coord::from(v)?)));
                             next += 1;
                         }
@@ -1507,7 +1756,8 @@ impl Interp {
         let who: Vec<Point> = per.iter().zip(pts).flat_map(|(k, p)| k.iter().map(move |_| p.clone())).collect();
         let lens: Vec<usize> = per.iter().map(|k| k.len()).collect();
         let mut v = self.batch_read(id, &who, per.into_iter().flatten().collect())?.into_iter();
-        Some(lens.into_iter().map(|n| Value::List(v.by_ref().take(n).collect())).collect())
+        let out: Vec<Value> = lens.into_iter().map(|n| Value::list(v.by_ref().take(n).collect())).collect();
+        out.iter().all(|v| v.depth() <= MAX_DEPTH).then_some(out)
     }
 
     fn cell(&mut self, k: Key) -> R<Value> {
@@ -1716,7 +1966,7 @@ impl Interp {
         each_expr(cond, &mut |e| {
             if let Expr::Var(n) = e {
                 // Змінна стрілки, що живе лише всередині самої умови, тут ще не існує
-                let inner = n.contains('#') && !self.frames.last().unwrap().iter().flatten().any(|(k, _)| k == n);
+                let inner = n.contains('#') && !self.frames.last().unwrap().iter().flatten().any(|(k, _)| **k == **n);
                 if !inner && !names.contains(n) {
                     names.push(n.clone());
                 }
@@ -1734,7 +1984,7 @@ impl Interp {
                         let n = &n;
                         states.iter().map(move |(v, q)| {
                             let mut w = w.clone();
-                            w.push((n.clone(), v.clone()));
+                            w.push((n.as_str().into(), v.clone()));
                             (w, p * q)
                         })
                     })

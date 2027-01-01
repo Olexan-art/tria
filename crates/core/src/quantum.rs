@@ -9,6 +9,9 @@ type R<T> = Result<T, String>;
 /// Комплексне число: дійсна та уявна частини.
 pub type C = (f64, f64);
 
+/// Дія над половинами блоку: номер першої амплітуди, нижні, верхні.
+type Pair<'a> = dyn Fn(usize, &mut [C], &mut [C]) + Sync + 'a;
+
 pub const MAX_QUBITS: usize = 20;
 /// Стани з меншою ймовірністю вважаються похибкою округлення.
 const TINY: f64 = 1e-12;
@@ -68,20 +71,61 @@ impl Reg {
         }
     }
 
+    /// Роздає пари амплітуд, що різняться одним бітом `b`: `f(номер першої, нижні, верхні)`.
+    /// Великий регістр ділиться між ядрами.
+    fn pairs(&mut self, b: usize, f: &Pair) {
+        let line = |base: usize, part: &mut [C]| {
+            for (k, c) in part.chunks_mut(2 * b).enumerate() {
+                let (lo, hi) = c.split_at_mut(b);
+                f(base + k * 2 * b, lo, hi);
+            }
+        };
+        let part = self.amp.len() / threads(self.amp.len());
+        if part == self.amp.len() {
+            return line(0, &mut self.amp);
+        }
+        std::thread::scope(|sc| {
+            if 2 * b <= part {
+                for (t, c) in self.amp.chunks_mut(part).enumerate() {
+                    sc.spawn(move || line(t * part, c));
+                }
+            } else {
+                for (k, c) in self.amp.chunks_mut(2 * b).enumerate() {
+                    let (lo, hi) = c.split_at_mut(b);
+                    for (j, (l, h)) in lo.chunks_mut(part / 2).zip(hi.chunks_mut(part / 2)).enumerate() {
+                        sc.spawn(move || f(k * 2 * b + j * part / 2, l, h));
+                    }
+                }
+            }
+        });
+    }
+
     /// Матриця 2x2 на кубіті `q`; діє лише там, де всі біти `ctrl` дорівнюють 1.
     fn apply(&mut self, ctrl: usize, q: usize, m: [C; 4]) {
-        let b = 1 << q;
-        for i in (0..self.amp.len()).filter(|i| i & b == 0 && i & ctrl == ctrl) {
-            let (x, y) = (self.amp[i], self.amp[i | b]);
-            self.amp[i] = add(mul(m[0], x), mul(m[1], y));
-            self.amp[i | b] = add(mul(m[2], x), mul(m[3], y));
-        }
+        let one = move |x: &mut C, y: &mut C| {
+            let (a, b) = (*x, *y);
+            *x = add(mul(m[0], a), mul(m[1], b));
+            *y = add(mul(m[2], a), mul(m[3], b));
+        };
+        self.pairs(1 << q, &|base, lo, hi| {
+            if ctrl == 0 {
+                lo.iter_mut().zip(hi).for_each(|(x, y)| one(x, y));
+            } else {
+                let on = lo.iter_mut().zip(hi).enumerate().filter(|(i, _)| (base + i) & ctrl == ctrl);
+                on.for_each(|(_, (x, y))| one(x, y));
+            }
+        });
     }
 
     /// Множить на e^(i·t) стани, де всі біти `mask` дорівнюють 1.
     fn turn(&mut self, mask: usize, t: f64) {
         let c = cis(t);
-        self.amp.iter_mut().enumerate().filter(|(i, _)| i & mask == mask).for_each(|(_, a)| *a = mul(*a, c));
+        // Старший біт маски ділить регістр навпіл: нижня половина не змінюється
+        let b = 1usize << mask.ilog2();
+        self.pairs(b, &|base, _, hi| {
+            let on = hi.iter_mut().enumerate().filter(|(i, _)| (base + b + i) & mask == mask);
+            on.for_each(|(_, a)| *a = mul(*a, c));
+        });
     }
 
     fn swap(&mut self, a: usize, b: usize) {
@@ -217,6 +261,14 @@ impl Reg {
     }
 }
 
+/// Скільки потоків варте такого регістра (завжди степінь двійки).
+fn threads(len: usize) -> usize {
+    if len < 1 << 17 {
+        return 1;
+    }
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    1 << n.ilog2()
+}
 fn hadamard() -> [C; 4] {
     let h = (FRAC_1_SQRT_2, 0.0);
     [h, h, h, (-FRAC_1_SQRT_2, 0.0)]
