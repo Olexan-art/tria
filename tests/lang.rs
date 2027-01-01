@@ -207,3 +207,57 @@ fn fast_range_loop_edge_cases() {
     assert_eq!(out("let s = 7\nfor i in range(5, 2) { s = 99 }\nprint(s)"), "7");
 }
 
+fn big(s: &str) -> Result<Vec<String>, String> {
+    let s = s.to_string();
+    std::thread::Builder::new().stack_size(512 << 20).spawn(move || run(&s)).unwrap().join().unwrap()
+}
+#[test]
+fn space_rules_ranges_shift_neighbours() {
+    assert_eq!(out("space s[x, y] {\nb = a * 2\na = x * 10 + y\nc = a[x: x-1]\nn = sum(near(a))\nm = len(around(a))\n}\nprint(s.b[1,2], s.a[0..1, 0..2], s.c[1,2], s.n[1,2], s.m[0,0])"),
+        "24 [0, 1, 2, 10, 11, 12] 2 48 8");
+    assert_eq!(out("space s[k] {\nv = if k == \"a\" { 1 } else { 2 }\n}\nprint(s.v[\"a\"], s.v[\"b\"])\nlet l = [5,6]\nprint(l[1])"), "1 2|6");
+}
+#[test]
+fn space_recomputes_only_dependents() {
+    assert_eq!(out("let k = 1\nspace s[x] {\na = 0\nb = a + k\n}\nlet r = s.b[0..9]\nlet c = computed()\ns.a[3] = 5\nprint(s.b[0..3], computed() - c)\nk = 2\nprint(s.b[3])\nflow f = s.b[1]\non f { print(\"on\", f) }\ns.a[1] = 9"),
+        "[1, 1, 1, 6] 1|7|on 11");
+}
+#[test]
+fn space_parallel_equals_sequential() {
+    let sp = "space s[x, y, t] {\nv = if t == 0 { x * 7 % 5 + y } else { (sum(near(v[t: t-1], x, y)) + v[t: t-1]) % 1000 }\n}\n";
+    let par = big(&format!("{sp}print(sum(s.v[0..79, 0..79, 6]))")).unwrap();
+    let seq = big(&format!("{sp}let a = 0\nfor x in range(0,80) {{\nfor y in range(0,80) {{\na = a + s.v[x, y, 6]\n}}\n}}\nprint(a)")).unwrap();
+    assert_eq!(par, seq);
+}
+#[test]
+fn space_100_dims() {
+    assert_eq!(out("space g[d * 100] {\ns = 0\nn = max(near(s))\nz = len(near(s))\n}\ng.s[d7: 1, d42: 3] = 9\nprint(g.n[d7: 1, d42: 2], g.n[d7: 1, d42: 1], g.z[point(100, 0)])"), "9 0 200");
+}
+#[test]
+fn space_errors() {
+    for s in ["space s[x] {\na = a\n}\nprint(s.a[0])", "space s[x] {\na = a[x: x-1]\n}\nprint(s.a[0])", "space s[x] {\na = 1\n}\nprint(s.a[0,1])",
+        "space s[x] {\na = print(1)\n}\ns.a[0]", "space s[x, x] {\n}", "space s[x] {\na = 1 / 0\n}\nprint(s.a[0..999])", "space s[] {\n}",
+        "space s[d * 50] {\na = 0\nb = around(a)\n}\ns.b[d1: 0]", "let g = 0\nfn f() { g = 1 }\nspace s[x] {\na = f()\n}\ns.a[0]", "space s[x] {\na = 1\n}\ns.zz[0]",
+        "space s[x] {\na = 1\n}\ns.a[1.5]", "space s[x] {\na = x\n}\nprint(s.a[0..99999999])", "space s[x] { a = if x { 1 } }"] {
+        let e = big(s).expect_err(s);
+        assert!(e.starts_with("Рядок "), "{e}");
+    }
+    assert_eq!(big("space s[t] {\na = if t == 0 { 0 } else { a[t: t-1] + 1 }\n}\nprint(s.a[9000])").unwrap(), ["9000"]);
+}
+#[test]
+fn space_batch_matches_pointwise() {
+    let sp = "let k = 3\nfn f(a) { return a * 2 }\nspace s[x, y] {\nz = 0\na = if x > 5 and y / x > 0.5 or x == 2 { f(x) + k } else if x == 0 { -1 } else { 100 / x }\nr = sum(z[x: x-2..x+2]) + len(here)\nc = if x <= 0 { y } else { c[x: x-1] + 1 }\nq = [a, r, c, max(around(z)), not (x == y)]\n}\ns.z[3, 3] = 7\n";
+    let a = big(&format!("{sp}for v in s.q[0..11, 0..11] {{ print(v) }}")).unwrap();
+    let b = big(&format!("{sp}for x in range(0,12) {{\nfor y in range(0,12) {{ print(s.q[x, y]) }}\n}}")).unwrap();
+    assert_eq!(a.len(), 144);
+    assert_eq!(a, b);
+}
+#[test]
+fn space_sees_dims_and_quant_and_recomputes() {
+    // Правило читає вимір змінної та quant; зміна виміру має скинути пораховане, зокрема з іншого потоку
+    assert_eq!(
+        big("let lim = 1\nlim@trust = 5\nlet q = quant8([0, 255])\nspace s[x] {\na = if x > lim@trust { 1 } else { 0 }\nb = q[1] + x\n}\nprint(sum(s.a[0..9999]), s.b[2])\nlim@trust = 9\nprint(sum(s.a[0..9999]))\nlim = 2\nprint(lim@ver)").unwrap(),
+        ["9994 257", "9990", "2"]
+    );
+    assert!(run("let g = 1\nfn f() {\ng@t = 2\nreturn 1\n}\nspace s[x] {\na = f()\n}\nprint(s.a[0])").is_err());
+}

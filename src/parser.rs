@@ -1,6 +1,6 @@
 //! Лексер і парсер TRIA.
 use crate::value::Value;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
@@ -22,9 +22,23 @@ pub enum Expr {
     Bin(&'static str, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
+    /// Вираз-вибір: `if c { a } else { b }`.
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `простір.клітинка[...]` або `ім'я[...]` (клітинка поточного простору чи список).
+    Cell(Option<String>, String, Vec<Ix>),
+    /// Сусіди: near (по одній осі) або around (з діагоналями).
+    Near { diag: bool, name: String, ixs: Vec<Ix>, axes: Vec<String> },
 }
 
-pub type Block = Rc<Vec<Stmt>>;
+/// Один індекс: `5`, `0..9` або зсув по осі `час: час-1`.
+#[derive(Clone, Debug)]
+pub struct Ix {
+    pub axis: Option<String>,
+    pub from: Expr,
+    pub to: Option<Expr>,
+}
+
+pub type Block = Arc<Vec<Stmt>>;
 
 #[derive(Clone, Debug)]
 pub struct Stmt {
@@ -48,15 +62,19 @@ pub enum Kind {
     For(String, Expr, Block),
     Return(Option<Expr>),
     Break,
+    /// Назва, осі (ім'я, скільки їх), правила клітинок.
+    Space(String, Vec<(String, Option<usize>)>, Vec<(String, Expr)>),
+    Put(String, String, Vec<Ix>, Expr),
     Expr(Expr),
 }
 
 const KEYWORDS: &[&str] = &[
     "let", "flow", "sync", "via", "channel", "device", "fn", "on", "if", "else", "while", "for", "in", "return",
     "break", "true", "false", "nil", "and", "or", "not",
+    "space",
 ];
 const SYMS: &[&str] = &[
-    "==", "!=", "<=", ">=", "?{", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "{", "}", "[", "]", ",", ":", "@",
+    "==", "!=", "<=", ">=", "?{", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "{", "}", "[", "]", ",", ":", "@", "..", ".",
 ];
 
 fn lex(src: &str) -> Result<Vec<(Tok, usize)>, String> {
@@ -154,7 +172,7 @@ pub fn parse(src: &str) -> Result<Block, String> {
     while p.peek() != &Tok::Eof {
         out.push(p.stmt()?);
     }
-    Ok(Rc::new(out))
+    Ok(Arc::new(out))
 }
 
 impl P {
@@ -225,7 +243,7 @@ impl P {
         }
         self.next();
         self.depth -= 1;
-        Ok(Rc::new(out))
+        Ok(Arc::new(out))
     }
 
     fn stmt(&mut self) -> Result<Stmt, String> {
@@ -295,7 +313,7 @@ impl P {
                         self.enter()?;
                         let s = self.stmt()?;
                         self.depth -= 1;
-                        Some(Rc::new(vec![s]))
+                        Some(Arc::new(vec![s]))
                     } else {
                         Some(self.block()?)
                     }
@@ -319,6 +337,36 @@ impl P {
                 Kind::Return(if none { None } else { Some(self.expr()?) })
             }
             "break" => Kind::Break,
+            "space" => {
+                let n = self.name()?;
+                self.want("[")?;
+                let mut axes = Vec::new();
+                while !self.eat("]") {
+                    let a = self.name()?;
+                    let mut many = None;
+                    if self.eat("*") {
+                        match self.next() {
+                            Tok::Lit(Value::Int(k)) if (1..=10_000).contains(&k) => many = Some(k as usize),
+                            _ => return self.err("кількість осей: від 1 до 10000"),
+                        }
+                    }
+                    axes.push((a, many));
+                    if !self.is("]") {
+                        self.want(",")?;
+                    }
+                }
+                self.want("{")?;
+                let mut cells = Vec::new();
+                while !self.eat("}") {
+                    let c = self.name()?;
+                    self.want("=")?;
+                    cells.push((c, self.expr()?));
+                    if self.same_line() && !self.is("}") {
+                        return self.err("кожне правило має бути з нового рядка");
+                    }
+                }
+                Kind::Space(n, axes, cells)
+            }
             _ => {
                 let e = self.expr()?;
                 if self.is("=") {
@@ -327,7 +375,8 @@ impl P {
                     match e {
                         Expr::Var(n) => Kind::Assign(n, rhs),
                         Expr::Dim(n, d) => Kind::AssignDim(n, d, rhs),
-                        _ => return self.err("присвоїти можна лише імені або виміру (x@вимір)"),
+                        Expr::Cell(Some(s), c, i) => Kind::Put(s, c, i, rhs),
+                        _ => return self.err("присвоїти можна лише імені, виміру (x@вимір) або простір.клітинка[...]"),
                     }
                 } else {
                     Kind::Expr(e)
@@ -385,12 +434,56 @@ impl P {
         }
         let mut e = self.atom()?;
         while self.is("[") && self.same_line() {
+            if let Expr::Var(n) = e {
+                e = Expr::Cell(None, n, self.ixs()?);
+                continue;
+            }
             self.next();
             let i = self.expr()?;
             self.want("]")?;
             e = Expr::Index(Box::new(e), Box::new(i));
         }
         Ok(e)
+    }
+
+    fn ixs(&mut self) -> Result<Vec<Ix>, String> {
+        self.want("[")?;
+        let mut v = Vec::new();
+        while !self.eat("]") {
+            let named = matches!(self.t.get(self.i + 1), Some((Tok::Sym(":"), _)));
+            let axis = if named { Some(self.name()?) } else { None };
+            if named {
+                self.next();
+            }
+            let from = self.expr()?;
+            let to = if self.eat("..") { Some(self.expr()?) } else { None };
+            v.push(Ix { axis, from, to });
+            if !self.is("]") {
+                self.want(",")?;
+            }
+        }
+        if v.is_empty() { self.err("порожні дужки []") } else { Ok(v) }
+    }
+
+    fn if_expr(&mut self) -> Result<Expr, String> {
+        self.enter()?;
+        let c = self.expr()?;
+        self.want("{")?;
+        let a = self.expr()?;
+        self.want("}")?;
+        if !self.eat("else") {
+            return self.err("у виразі if потрібне else");
+        }
+        let b = if self.eat("if") {
+            self.if_expr()?
+        } else {
+            self.want("{")?;
+            let b = self.expr()?;
+            self.want("}")?;
+            b
+        };
+        self.depth -= 1;
+        Ok(Expr::If(Box::new(c), Box::new(a), Box::new(b)))
     }
 
     fn atom(&mut self) -> Result<Expr, String> {
@@ -414,6 +507,9 @@ impl P {
             }
             return Ok(Expr::Maybe(v));
         }
+        if self.eat("if") {
+            return self.if_expr();
+        }
         for (k, v) in [("true", Value::Bool(true)), ("false", Value::Bool(false)), ("nil", Value::Nil)] {
             if self.eat(k) {
                 return Ok(Expr::Lit(v));
@@ -429,7 +525,22 @@ impl P {
         };
         if self.is("(") && self.same_line() {
             self.next();
+            if n == "near" || n == "around" {
+                let name = self.name()?;
+                let ixs = if self.is("[") { self.ixs()? } else { vec![] };
+                let mut axes = Vec::new();
+                while self.eat(",") {
+                    axes.push(self.name()?);
+                }
+                self.want(")")?;
+                return Ok(Expr::Near { diag: n == "around", name, ixs, axes });
+            }
             return Ok(Expr::Call(n, self.list(")")?));
+        }
+        if self.is(".") && self.same_line() {
+            self.next();
+            let c = self.name()?;
+            return Ok(Expr::Cell(Some(n), c, self.ixs()?));
         }
         if self.eat("@") {
             // Після @ дозволене й ключове слово: alert@via
