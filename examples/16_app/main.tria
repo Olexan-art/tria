@@ -1,0 +1,10 @@
+# Програма з кількох файлів: tria run examples/16_app/main.tria [файл.json]
+import "report.tria" as report
+
+let demo = "[{\"city\": \"Київ\", \"sum\": 120}, {\"city\": \"Львів\", \"sum\": 200}, {\"city\": \"Київ\", \"sum\": 95.5}]"
+let rows = from_json(if len(args()) > 0 { read_file(args()[0]) } else { demo })
+
+let by = report.summary(rows)
+print("разом за містами:", by)
+print("найбільше:", report.top(by))
+print(to_json({rows: len(rows), cities: keys(by), total: values(by) |> sum()}))

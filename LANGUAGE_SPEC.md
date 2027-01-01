@@ -1,4 +1,4 @@
-# TRIA Language Specification (v0.10)
+# TRIA Language Specification (v0.11)
 
 > **Audience:** Human developers and AI coding agents.
 > Read this specification to write valid, idiomatic, bug-free `.tria` programs on the first try.
@@ -24,15 +24,17 @@ TRIA also includes reactive dataflow (`flow`, `on`) and optional multi-channel s
 ## 2. CLI Usage
 
 ```bash
-tria run <file.tria>     # Execute a TRIA source file
+tria run <file.tria> [args]   # Execute a TRIA source file; args() returns the rest
 tria repl                # Start interactive REPL
 ```
 
 Limits (for `run` and `repl`), useful for code you did not write:
 
+Flags go before the file name; everything after it belongs to the program.
+
 | Flag | Effect |
 |---|---|
-| `--safe` | No sync plugin, so no network and no file access; 1024 MB and 60 s unless set explicitly |
+| `--safe` | No network, no `read_file` / `write_file` / `file_exists`, imports only from the program's own folder; 1024 MB and 60 s unless set explicitly |
 | `--mem MB` | Heap limit in megabytes |
 | `--time S` | Wall-clock limit in seconds |
 
@@ -47,13 +49,13 @@ A program that exceeds a limit is stopped with exit code `3`. Ordinary errors gi
 - **Line-Oriented Statements:** **Exactly ONE statement per line.** Semicolons are NOT used. Writing `let a = 1 let b = 2` on one line is a syntax error.
 - **Identifiers:** Start with an alphabetic Unicode character or `_`, followed by alphanumeric Unicode characters or `_`. Cyrillic and other Unicode scripts are fully supported.
 - **Reserved Keywords:**
-  `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`, `space`, `burst`
+  `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`, `space`, `burst`, `import`
 - **Literals:**
   - `int`: 64-bit signed integer (`0`, `42`, `-7`). Overflow raises a runtime error.
   - `float`: 64-bit IEEE-754 float (`3.14`, `0.5`).
   - `bool`: `true`, `false`.
   - `nil`: `nil`.
-  - `str`: double-quoted UTF-8 string (`"hello\n"`, escapes: `\n`, `\t`, `\"`, `\\`).
+  - `text`: double-quoted UTF-8 string (`"hello\n"`, escapes: `\n`, `\t`, `\"`, `\\`).
 
 ### 3.2 Formal Grammar (EBNF)
 
@@ -73,12 +75,15 @@ stmt        = "let" IDENT "=" expr
             | "for" IDENT "in" expr block
             | "return" [ expr ]
             | "break"
+            | "import" TEXT "as" IDENT
             | IDENT "=" expr
+            | IDENT path "=" expr
             | IDENT "@" IDENT "=" expr
             | "space" IDENT "[" axis { "," axis } "]" "{" { IDENT "=" expr } "}"
             | IDENT "." IDENT indexes "=" expr
             | expr ;
 
+path        = ( "[" expr "]" | "." IDENT ) { "[" expr "]" | "." IDENT } ;
 axis        = IDENT [ "*" INT ] ;
 indexes     = "[" index { "," index } "]" ;
 index       = [ IDENT ":" ] expr [ ".." expr ] ;
@@ -96,9 +101,9 @@ cmp_expr    = add_expr { ( "<" | ">" | "<=" | ">=" ) add_expr } ;
 add_expr    = mul_expr { ( "+" | "-" ) mul_expr } ;
 mul_expr    = unary    { ( "*" | "/" | "%" ) unary } ;
 unary       = ( "-" | "not" ) unary | postfix ;
-postfix     = primary { "(" [ call_args ] ")" | "[" expr "]" } ;
+postfix     = primary { "(" [ call_args ] ")" | "[" expr "]" | "." IDENT } ;
 
-primary     = INT | FLOAT | STR | "true" | "false" | "nil"
+primary     = INT | FLOAT | TEXT | "true" | "false" | "nil"
             | IDENT [ "@" IDENT ]
             | IDENT "." IDENT indexes
             | IDENT indexes
@@ -107,6 +112,8 @@ primary     = INT | FLOAT | STR | "true" | "false" | "nil"
             | "if" expr "{" expr "}" "else" ( "{" expr "}" | "if" ... )
             | "(" expr ")"
             | "[" [ expr_list ] "]"
+            | "{" [ key ":" expr { "," key ":" expr } ] "}"   (* key = IDENT or expr *)
+            | IDENT "." IDENT "(" [ call_args ] ")"            (* module function *)
             | "?{" expr ":" expr { "," expr ":" expr } "}" ;
 ```
 
@@ -134,12 +141,13 @@ primary     = INT | FLOAT | STR | "true" | "false" | "nil"
 | `text` | UTF-8 string | `"Київ"`, `"a" + 1` (`"a1"`) |
 | `nil` | Absence of value | `nil` |
 | `list` | Dynamic heterogeneous list | `[1, "a", true]` |
+| `map` | Text keys to any values, always in alphabetical key order | `{name: "Олег", tags: [1, 2]}` |
 | `maybe` | Weighted probability distribution (max 4096 states, normalized to sum 1.0) | `?{ "sun": 70, "rain": 30 }` |
 | `quant` | Compact 8-bit (`TQ8`) or 4-bit (`TQ4`) affine-quantized numeric vector (max 65,536 elements) | `quant8([1, 2, 3])` |
 | `qubits` | Quantum register of 1 to 20 qubits (complex amplitudes) | `qubits(2)` |
 
 **Division note:** `/` always returns `float` (`7 / 2 == 3.5`). Division or modulo by `0` raises a runtime error.
-**String concatenation:** `+` with either operand as `str` converts the other operand to string and concatenates (`"v=" + 1` -> `"v=1"`).
+**String concatenation:** `+` with either operand as `text` converts the other operand to string and concatenates (`"v=" + 1` -> `"v=1"`).
 
 ---
 
@@ -154,9 +162,9 @@ Every top-level variable declared with `let`, `flow`, or `sync` has orthogonal d
 | `x@ver` | `int` | Monotonic write version counter (starts at `1` on declaration, increments on every assignment). |
 | `x@prev` | `any` | Value of `x` immediately before the last write (`nil` if never mutated). |
 | `x@history` | `list` | Bounded chronological list of up to the last **64** values of `x` (oldest first, current last). |
-| `x@dims` | `list[str]` | Sorted list of all available dimension names on `x` (built-in + custom). |
-| `x@from` | `str` | *(Only on `sync` variables)* 16-bit hex sender device ID, e.g. `"#a1b2"`. |
-| `x@via` | `str` | *(Only on `sync` variables)* Channel name through which the latest value arrived (`"local"`, `"net"`, etc.). |
+| `x@dims` | `list[text]` | Sorted list of all available dimension names on `x` (built-in + custom). |
+| `x@from` | `text` | *(Only on `sync` variables)* 16-bit hex sender device ID, e.g. `"#a1b2"`. |
+| `x@via` | `text` | *(Only on `sync` variables)* Channel name through which the latest value arrived (`"local"`, `"net"`, etc.). |
 
 ### 5.2 Custom Writable Dimensions
 Any custom dimension can be attached to a top-level variable (`let`, `flow`, `sync`) using `x@dim = expr`:
@@ -250,14 +258,14 @@ a = 5   # prints: b changed to 10
 | Function | Arguments | Return | Notes |
 |---|---|---|---|
 | `print(...)` | any count | `nil` | Prints space-separated values + newline |
-| `len(x)` | `list \| str \| quant` | `int` | Character count for `str`, element count for `list`/`quant` |
+| `len(x)` | `list \| map \| text \| quant` | `int` | Character count for `text`, element count for `list`/`quant` |
 | `size(v)` | any | `int` | Wire-encoded byte size of value |
 | `push(list, v)` | `(list, any)` | `list` | Returns a new list with `v` appended (immutable) |
 | `range(a, b)` | `(int, int)` | `list[int]` | Half-open `[a, b)`, max 10M. Zero-alloc fast path in `for i in range(a, b)` |
 | `zeros(n)` | `int` | `list[float]` | `n` floats `0.0` (max 65,536) |
 | `linspace(a, b, n)` | `(num, num, int)` | `list[float]` | `n` evenly spaced floats in `[a, b]` (max 65,536) |
-| `text(v)` | any | `str` | String representation |
-| `type(v)` | any | `str` | Type name (`"int"`, `"float"`, `"bool"`, `"text"`, `"nil"`, `"list"`, `"maybe"`, `"quant"`) |
+| `text(v)` | any | `text` | String representation |
+| `type(v)` | any | `text` | Type name (`"int"`, `"float"`, `"bool"`, `"text"`, `"nil"`, `"list"`, `"map"`, `"maybe"`, `"quant"`, `"qubits"`) |
 | `now()` | none | `int` | Current Unix timestamp in seconds |
 | `now_ms()` | none | `int` | Current Unix timestamp in milliseconds |
 | `seed(n)` | `int` | `nil` | Seed the PRNG used by `collapse()` |
@@ -419,3 +427,60 @@ print(outcomes(bell))                        # ?{0: 50.0%, 3: 50.0%}
 - Separate `outcomes` calls are independent distributions. To compare entangled qubits, take the joint result: `outcomes(r) |> map(m => bit(m, 0) == bit(m, 1))`.
 - `x@history` of a variable holding more than 12 qubits keeps only the current register.
 - Your own functions take priority over gates with the same name.
+
+---
+
+## 17. Maps, Text and JSON
+
+```tria
+let user = {name: "Олег", tags: [1, 2]}
+user.tags[0] = 10            # change one element in place
+user["age"] = 30             # add a key
+print(user.name, user.tags, get(user, "email", "-"))
+for key in user { print(key, user[key]) }
+```
+
+- `{name: 1}` uses the text `"name"` as the key. For a computed key write `{(k): 1}`.
+- `m.name` and `m["name"]` are the same. Reading a missing key is an error; use `get(m, key, default)` or `has(m, key)`.
+- Maps and lists are values: `let b = a` followed by a change to `a` does not affect `b`.
+- Assigning to an element of a list beyond its end is an error; use `push`.
+
+| Function | Meaning |
+|---|---|
+| `keys(m)`, `values(m)`, `has(m, k)`, `remove(m, k)` | `remove` returns a new map |
+| `get(m, k, default)`, `get(list, i, default)` | Read without an error |
+| `m1 + m2` | Merge; values of `m2` win |
+| `to_json(v)`, `from_json(text)` | `maybe`, `quant`, `qubits`, NaN have no JSON form |
+| `split(s, sep)`, `join(list, sep)`, `trim(s)`, `upper(s)`, `lower(s)`, `replace(s, a, b)` | |
+| `contains(text, part)`, `contains(list, v)` | `bool` |
+| `slice(x, from, to)` | Part of a `text` or `list`, `to` excluded |
+| `sort(list)` | Ascending; all numbers or all text |
+| `num(text)` | `int`, `float` or `nil` if it is not a number |
+
+## 18. Modules
+
+```tria
+import "lib/geo.tria" as geo
+print(geo.area(3, 4), geo.scale)
+```
+
+- The path is relative to the importing file. Names of different files never collide.
+- `geo.name` reads variables, flows, spaces (`geo.grid.v[1, 2]`) and calls functions. Only the module itself can change its variables.
+- A module imported from several files exists once and its statements run once, before the importing program. Circular imports are an error.
+- `on` and `x@dim` work only with names of the same file.
+
+## 19. Files and Input
+
+| Function | Meaning |
+|---|---|
+| `read_file(path)`, `write_file(path, text)`, `file_exists(path)` | UTF-8 text; the path is relative to the current folder; `write_file` replaces the file |
+| `args()` | Command-line arguments after the file name, `list[text]` |
+| `read_line()` | One line from standard input, `nil` at the end |
+
+They are not allowed inside space rules, and `--safe` disables file access.
+
+## 20. Performance Notes
+
+- Functions that change only their own variables (numbers, text, lists, maps, calls to similar functions) are translated once and run several times faster. Put hot loops in such a function instead of the top level: a function that assigns to a global variable, prints, reads a space or contains an arrow runs on the ordinary path.
+- `sum avg min max count any all` over a region keep only running totals, so 100M points need a few tens of megabytes.
+- Changing a global variable recomputes only the cells of rules that read it, directly or through other rules.

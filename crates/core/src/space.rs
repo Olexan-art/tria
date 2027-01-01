@@ -107,7 +107,8 @@ pub struct SpaceState {
     readers: HashMap<Key, Vec<Key>, Build>,
     /// Журнал читань (що, хто); у `readers` розкладається лише перед зміною.
     reads: Vec<Vec<(Key, Key)>>,
-    globals: HashSet<String>,
+    /// Які правила читали цю глобальну змінну.
+    globals: HashMap<String, HashSet<usize>>,
     pub here: Vec<Option<(Arc<Space>, Point)>>,
     pub stack: Vec<Key>,
     pub active: KeySet,
@@ -156,17 +157,32 @@ impl SpaceState {
         }
     }
     pub fn global_read(&mut self, n: &str) {
-        if !self.stack.is_empty() && !self.globals.contains(n) {
-            self.globals.insert(n.into());
+        let Some((id, _)) = self.stack.last() else { return };
+        if !self.globals.get(n).is_some_and(|s| s.contains(id)) {
+            self.globals.entry(n.into()).or_default().insert(*id);
         }
     }
     pub fn global_changed(&mut self, n: &str) {
-        if self.globals.contains(n) {
-            self.thaw();
-            self.memo.clear();
-            self.readers.clear();
-            self.reads.clear();
+        // Забуваємо лише правила, що читали змінну, і ті, що читали їх
+        let Some(mut hit) = self.globals.remove(n) else { return };
+        self.thaw();
+        let logged = self.reads.iter().flatten().map(|(a, b)| (a.0, b.0));
+        let sorted = self.readers.iter().flat_map(|(a, l)| l.iter().map(|b| (a.0, b.0)));
+        let edges: HashSet<(usize, usize)> = logged.chain(sorted).collect();
+        let mut todo: Vec<usize> = hit.iter().copied().collect();
+        while let Some(id) = todo.pop() {
+            for (_, who) in edges.iter().filter(|e| e.0 == id) {
+                if hit.insert(*who) {
+                    todo.push(*who);
+                }
+            }
         }
+        self.memo.retain(|k, _| !hit.contains(&k.0));
+        self.reads.iter_mut().for_each(|l| l.retain(|(_, who)| !hit.contains(&who.0)));
+        self.readers.retain(|_, l| {
+            l.retain(|who| !hit.contains(&who.0));
+            !l.is_empty()
+        });
     }
     pub fn freeze(&mut self) {
         self.thaw();
@@ -195,7 +211,9 @@ impl SpaceState {
             self.reads.push(vec![]);
         }
         self.reads.extend(w.reads);
-        self.globals.extend(w.globals);
+        for (n, ids) in w.globals {
+            self.globals.entry(n).or_default().extend(ids);
+        }
         self.computed += w.computed;
     }
     pub fn show(&self, k: &Key) -> String {

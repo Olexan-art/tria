@@ -97,6 +97,14 @@ impl Col {
             _ => (0..n).filter(|&i| same(&self.at(i), v)).count(),
         }
     }
+    /// Довжина числового стовпця.
+    fn dense_len(&self) -> Option<usize> {
+        match self {
+            Col::I(x) => Some(x.len()),
+            Col::F(x) => Some(x.len()),
+            _ => None,
+        }
+    }
     /// Розгортає сталу, щоб колонка мала n елементів.
     fn dense(self, n: usize) -> Col {
         match self {
@@ -398,8 +406,140 @@ struct Shared<'a> {
     w: &'a World<'a>,
 }
 
-/// Ділить область на шматки й рахує їх на всіх ядрах. Повертає колонки по порядку.
+/// Усі колонки області по порядку.
 pub fn run(w: &World, id: usize, region: Region, moves: bool) -> Option<(Cols, usize)> {
+    let mut cols = Vec::new();
+    let n = parts(w, id, region, moves, &|c, n| Some((c, n)), &mut |x| {
+        cols.push(x);
+        Some(())
+    })?;
+    Some((cols, n))
+}
+
+/// Підсумок одного шматка.
+enum Part {
+    /// Сума цілих і сам шматок: після дійсного числа його додають поелементно.
+    Int(i64, C),
+    /// Дійсні числа додаються строго по порядку, тож шматок передається цілим.
+    Raw(C),
+    One(Value),
+    Count(usize),
+}
+
+/// Додає стовпець до суми в порядку точок, як це робить `fold`. Повертає, скільки чисел додано.
+fn add_col(acc: &mut Option<Value>, c: &Col) -> Option<usize> {
+    match (&mut *acc, c) {
+        (Some(Value::Float(a)), Col::F(x)) => {
+            *a = x.iter().fold(*a, |a, b| a + b);
+            return Some(x.len());
+        }
+        (Some(Value::Float(a)), Col::I(x)) => {
+            *a = x.iter().fold(*a, |a, b| a + *b as f64);
+            return Some(x.len());
+        }
+        (None, Col::F(x)) => {
+            *acc = Some(Value::Float(x.iter().copied().reduce(|a, b| a + b)?));
+            return Some(x.len());
+        }
+        _ => {}
+    }
+    let n = match c {
+        Col::I(x) => x.len(),
+        Col::F(x) => x.len(),
+        Col::V(x) => x.len(),
+        _ => return None,
+    };
+    let mut added = 0;
+    for i in 0..n {
+        let v = c.at(i);
+        let next = match (acc.as_ref(), &v) {
+            (_, Value::Nil) => continue,
+            (None, Value::Int(_) | Value::Float(_)) => v,
+            (Some(Value::Int(a)), Value::Int(b)) => Value::Int(a.checked_add(*b)?),
+            (Some(a), Value::Int(_) | Value::Float(_)) => Value::Float(a.num().ok()? + v.num().ok()?),
+            _ => return None,
+        };
+        *acc = Some(next);
+        added += 1;
+    }
+    Some(added)
+}
+
+/// Число, яке порівнюється однаково точно і як ціле, і як дійсне.
+fn exact(v: &Value) -> bool {
+    match v {
+        Value::Int(n) => n.unsigned_abs() <= 1 << 53,
+        Value::Float(f) => !f.is_nan(),
+        v => *v == Value::Nil,
+    }
+}
+
+/// Згортка області без зберігання самої області: кожен шматок зникає одразу після підсумку.
+/// None: випадок незвичний, і його порахує `fold_cols` з тим самим результатом.
+pub fn run_fold(w: &World, id: usize, region: Region, moves: bool, name: &str, what: Option<&Value>) -> Option<(Value, usize)> {
+    let live = |v: &Value| !matches!(v, Value::Nil | Value::Bool(false));
+    let small = |c: C, n: usize| -> Option<Part> {
+        Some(match (name, &*c) {
+            ("count", c) if what.is_some() => Part::Count(c.count_eq(what?, n)),
+            ("count", Col::I(_) | Col::F(_)) => Part::Count(n),
+            ("count", Col::B(x)) => Part::Count(x.iter().filter(|b| **b).count()),
+            ("count", Col::D(x, d)) => {
+                let live: Vec<bool> = d.iter().map(live).collect();
+                Part::Count(x.iter().filter(|i| live[**i as usize]).count())
+            }
+            ("count", Col::V(x)) => Part::Count(x.iter().filter(|v| live(v)).count()),
+            ("sum" | "avg", Col::I(x)) => Part::Int(x.iter().try_fold(0i64, |a, &b| a.checked_add(b))?, c.clone()),
+            ("sum" | "avg", Col::K(Value::Int(k))) => Part::Int(k.checked_mul(n as i64)?, Arc::new((*c).clone().dense(n))),
+            ("sum" | "avg", Col::F(_) | Col::V(_)) => Part::Raw(c.clone()),
+            ("min" | "max", Col::K(v @ Value::Int(_))) => Part::One(v.clone()),
+            ("min", Col::I(x)) => Part::One(Value::Int(*x.iter().min()?)),
+            ("max", Col::I(x)) => Part::One(Value::Int(*x.iter().max()?)),
+            ("min" | "max", Col::F(x)) if x.iter().all(|f| !f.is_nan()) => {
+                let better = |a: f64, b: f64| if (name == "min" && b < a) || (name == "max" && b > a) { b } else { a };
+                Part::One(Value::Float(x.iter().copied().reduce(better)?))
+            }
+            ("min" | "max", Col::V(x)) if x.iter().all(exact) => Part::One(fold(name, x).ok()?),
+            ("any", Col::B(x)) => Part::One(Value::Bool(x.contains(&true))),
+            ("all", Col::B(x)) => Part::One(Value::Bool(!x.contains(&false))),
+            _ => return None,
+        })
+    };
+    let (mut acc, mut added): (Option<Value>, usize) = (None, 0);
+    let computed = parts(w, id, region, moves, &small, &mut |p| {
+        match (acc.as_mut(), p) {
+            (_, Part::Count(n)) => added += n,
+            (None, Part::Int(s, c)) => {
+                acc = Some(Value::Int(s));
+                added += c.dense_len()?;
+            }
+            (Some(Value::Int(a)), Part::Int(s, c)) => {
+                *a = a.checked_add(s)?;
+                added += c.dense_len()?;
+            }
+            (_, Part::Int(_, c) | Part::Raw(c)) => added += add_col(&mut acc, &c)?,
+            (None, Part::One(v)) => acc = Some(v),
+            (Some(Value::Bool(a)), Part::One(Value::Bool(b))) => *a = if name == "any" { *a | b } else { *a & b },
+            (Some(a), Part::One(b)) if a.type_name() == b.type_name() || (exact(a) && exact(&b)) => {
+                *a = fold(name, &[a.clone(), b]).ok()?;
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
+    let v = match name {
+        "count" => Value::Int(added as i64),
+        "avg" => Value::Float(acc?.num().ok()? / added as f64),
+        _ => acc?,
+    };
+    Some((v, computed))
+}
+
+/// Ділить область на шматки й рахує їх на всіх ядрах: `small` працює паралельно,
+/// `take` отримує результати строго по порядку. Повертає кількість порахованих клітинок.
+fn parts<T: Send>(
+    w: &World, id: usize, region: Region, moves: bool, small: &(dyn Fn(C, usize) -> Option<T> + Sync),
+    take: &mut (dyn FnMut(T) -> Option<()> + Send),
+) -> Option<usize> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(32);
     let vol = region.vol();
     // Якщо правило дивиться на сусідів, дрібні шматки рахували б їх по кілька разів
@@ -416,7 +556,8 @@ pub fn run(w: &World, id: usize, region: Region, moves: bool) -> Option<(Cols, u
         }
     }
     let (next, fail, count) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-    let done: Vec<Mutex<Option<C>>> = parts.iter().map(|_| Mutex::new(None)).collect();
+    // Номер наступного шматка за порядком і ті, що випередили чергу
+    let queue = Mutex::new((0usize, HashMap::<usize, T>::new(), take));
     let shared = Shared { cells: &w.sp.cells, w };
     std::thread::scope(|sc| {
         for _ in 0..cores.min(parts.len()) {
@@ -427,11 +568,19 @@ pub fn run(w: &World, id: usize, region: Region, moves: bool) -> Option<(Cols, u
                 }
                 let budget = parts[i].vol().saturating_mul(3000).saturating_add(20_000_000);
                 let mut e = Engine { s: &shared, cache: vec![], held: 0, depth: 0, budget, computed: 0 };
-                match e.cell(id, &parts[i]) {
-                    Some(c) => *done[i].lock().unwrap() = Some(c),
-                    None => {
-                        fail.fetch_add(1, Ordering::Relaxed);
+                let out = e.cell(id, &parts[i]).and_then(|c| small(c, parts[i].vol()));
+                let ok = out.and_then(|t| {
+                    let mut q = queue.lock().ok()?;
+                    q.1.insert(i, t);
+                    loop {
+                        let at = q.0;
+                        let Some(t) = q.1.remove(&at) else { return Some(()) };
+                        q.0 += 1;
+                        (q.2)(t)?;
                     }
+                });
+                if ok.is_none() {
+                    fail.fetch_add(1, Ordering::Relaxed);
                 }
                 count.fetch_add(e.computed, Ordering::Relaxed);
             };
@@ -440,8 +589,7 @@ pub fn run(w: &World, id: usize, region: Region, moves: bool) -> Option<(Cols, u
             }
         }
     });
-    let cols = done.into_iter().zip(&parts).map(|(c, r)| Some((c.into_inner().ok()??, r.vol()))).collect::<Option<_>>()?;
-    Some((cols, count.into_inner()))
+    (fail.into_inner() == 0 && queue.into_inner().ok()?.0 == parts.len()).then(|| count.into_inner())
 }
 
 /// sum, avg, ... над усією областю.

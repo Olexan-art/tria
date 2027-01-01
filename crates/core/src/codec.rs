@@ -70,6 +70,15 @@ pub fn enc(v: &Value, o: &mut Vec<u8>, depth: usize) -> Result<(), String> {
                 o.extend_from_slice(&(*p as f32).to_be_bytes());
             }
         }
+        Value::Map(m) => {
+            o.push(10);
+            put(m.len() as u64, o);
+            for (k, v) in m.iter() {
+                put(k.len() as u64, o);
+                o.extend_from_slice(k.as_bytes());
+                enc(v, o, depth + 1)?;
+            }
+        }
         Value::Qubits(r) => {
             o.push(9);
             o.push(r.qubits() as u8);
@@ -129,6 +138,15 @@ pub fn dec(r: &mut &[u8], depth: usize) -> Option<Value> {
             let f = |b: &[u8]| Some(f64::from_be_bytes(b.try_into().ok()?));
             let amp = b.chunks(16).map(|c| Some((f(&c[..8])?, f(&c[8..])?))).collect::<Option<Vec<_>>>()?;
             Value::Qubits(Reg::from_amps(amp)?.into())
+        }
+        10 => {
+            let mut m = Vec::new();
+            for _ in 0..get(r)? {
+                let n = get(r)? as usize;
+                let k = String::from_utf8(take(r, n)?.to_vec()).ok()?;
+                m.push((k, dec(r, depth + 1)?));
+            }
+            Value::map(m)
         }
         _ => return None,
     })
