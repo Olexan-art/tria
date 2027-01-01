@@ -1,0 +1,8 @@
+# Один стан іде одразу трьома каналами
+device "Телефон А"
+channel net   = udp("127.0.0.1:9101", "127.0.0.1:9102")
+channel air   = sound("alert.wav", "unused.wav")
+channel torch = light("alert.blink", "unused.blink")
+sync alert = "" via net, air, torch
+alert = "Укриття відкрито"
+listen(3)

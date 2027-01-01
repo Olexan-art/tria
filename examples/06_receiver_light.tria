@@ -1,0 +1,5 @@
+device "Камера Г"
+channel torch = light("unused.blink", "alert.blink")
+sync alert = "" via torch
+on alert { print("Отримано:", alert, "| канал", alert@via, "| від", alert@from) }
+listen(1)

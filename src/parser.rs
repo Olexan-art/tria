@@ -1,321 +1,442 @@
-//! Парсер нелінійної мови TRIA v0.2 (.tria -> TriaGraph).
+//! Лексер і парсер TRIA.
+use crate::value::Value;
+use std::rc::Rc;
 
-use std::collections::BTreeMap;
-
-use crate::ir::{CryptoConfig, Edge, NodeDef, NodeOp, TriaGraph, Value};
-
-fn strip_line_comment(raw: &str) -> &str {
-    let mut in_quotes = false;
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            in_quotes = !in_quotes;
-        } else if !in_quotes && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            return &raw[..i];
-        }
-        i += 1;
-    }
-    raw
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Id(String),
+    Lit(Value),
+    Sym(&'static str),
+    Eof,
 }
 
-pub fn parse_graph(source: &str) -> Result<TriaGraph, String> {
-    let mut space_name = String::new();
-    let mut in_crypto = false;
-    let mut crypto = CryptoConfig::default();
-    let mut nodes: BTreeMap<String, NodeDef> = BTreeMap::new();
-    let mut edges: Vec<Edge> = Vec::new();
-    let mut max_steps: usize = 256;
-
-    for (idx, raw) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = strip_line_comment(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("space ").and_then(|s| s.strip_suffix('{')) {
-            space_name = rest.trim().trim_matches('"').to_string();
-            continue;
-        }
-        if line == "crypto {" {
-            in_crypto = true;
-            continue;
-        }
-        if line == "}" {
-            if in_crypto {
-                in_crypto = false;
-            }
-            continue;
-        }
-
-        if in_crypto {
-            let mut parts = line.splitn(2, char::is_whitespace);
-            let k = parts.next().unwrap_or("").trim();
-            let v = parts.next().unwrap_or("").trim();
-            match k {
-                "slot_ms" => {
-                    crypto.slot_ms = v
-                        .parse()
-                        .map_err(|_| format!("Рядок {}: некоректний slot_ms", line_no))?;
-                }
-                "max_drift_slots" => {
-                    crypto.max_drift_slots = v
-                        .parse()
-                        .map_err(|_| format!("Рядок {}: некоректний max_drift_slots", line_no))?;
-                }
-                "require_3d_lock" => {
-                    crypto.require_3d_lock = v == "true";
-                }
-                "max_steps" => {
-                    max_steps = v
-                        .parse()
-                        .map_err(|_| format!("Рядок {}: некоректний max_steps", line_no))?;
-                }
-                _ => return Err(format!("Рядок {}: невідома опція crypto '{}'", line_no, k)),
-            }
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("node ") {
-            let rest = rest.trim();
-            let mut split = rest.splitn(2, ':');
-            let name = split
-                .next()
-                .ok_or_else(|| format!("Рядок {}: очікувалось ім'я вузла", line_no))?
-                .trim()
-                .to_string();
-            let expr = split
-                .next()
-                .ok_or_else(|| format!("Рядок {}: очікувалось `:` після '{}'", line_no, name))?
-                .trim();
-            let op = parse_node_op(expr, line_no)?;
-            if nodes.contains_key(&name) {
-                return Err(format!("Рядок {}: дублікат вузла '{}'", line_no, name));
-            }
-            nodes.insert(name.clone(), NodeDef { name, op });
-            continue;
-        }
-
-        if line.contains("->") {
-            let chain: Vec<&str> = line.split("->").map(|s| s.trim()).collect();
-            if chain.len() < 2 {
-                return Err(format!("Рядок {}: некоректне ребро '{}'", line_no, line));
-            }
-            for w in chain.windows(2) {
-                edges.push(Edge {
-                    from: w[0].to_string(),
-                    to: w[1].to_string(),
-                });
-            }
-            continue;
-        }
-
-        return Err(format!("Рядок {}: невідома конструкція '{}'", line_no, line));
-    }
-
-    if space_name.is_empty() {
-        return Err("Відсутнє оголошення `space \"...\" { ... }`".into());
-    }
-
-    // Статична перевірка графу: усі ребра мають посилатися на оголошені вузли
-    let mut in_deg: BTreeMap<String, usize> = nodes.keys().map(|k| (k.clone(), 0)).collect();
-    let mut adj: BTreeMap<String, Vec<String>> = nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
-    for e in &edges {
-        if !nodes.contains_key(&e.from) {
-            return Err(format!("Ребро посилається на невідомий вузол '{}'", e.from));
-        }
-        if !nodes.contains_key(&e.to) {
-            return Err(format!("Ребро посилається на невідомий вузол '{}'", e.to));
-        }
-        *in_deg.get_mut(&e.to).unwrap() += 1;
-        adj.get_mut(&e.from).unwrap().push(e.to.clone());
-    }
-
-    // Алгоритм Кана: перевірка на відсутність циклів (гарантія DAG)
-    let mut queue: std::collections::VecDeque<String> = in_deg
-        .iter()
-        .filter(|(_, &d)| d == 0)
-        .map(|(k, _)| k.clone())
-        .collect();
-    let mut visited = 0usize;
-    while let Some(u) = queue.pop_front() {
-        visited += 1;
-        for v in &adj[&u] {
-            let deg = in_deg.get_mut(v).unwrap();
-            *deg -= 1;
-            if *deg == 0 {
-                queue.push_back(v.clone());
-            }
-        }
-    }
-    if visited != nodes.len() {
-        return Err("CYCLE_DETECTED: граф містить цикл — виконання заборонено".into());
-    }
-
-    Ok(TriaGraph {
-        space_name,
-        crypto,
-        nodes,
-        edges,
-        max_steps,
-    })
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Lit(Value),
+    Var(String),
+    /// `alert@time`: вимір синхронізованого стану.
+    Dim(String, String),
+    List(Vec<Expr>),
+    Maybe(Vec<(Expr, Expr)>),
+    Un(&'static str, Box<Expr>),
+    Bin(&'static str, Box<Expr>, Box<Expr>),
+    Call(String, Vec<Expr>),
+    Index(Box<Expr>, Box<Expr>),
 }
 
-fn parse_node_op(expr: &str, line_no: usize) -> Result<NodeOp, String> {
-    let open = expr
-        .find('(')
-        .ok_or_else(|| format!("Рядок {}: очікувались дужки у '{}'", line_no, expr))?;
-    let close = expr
-        .rfind(')')
-        .ok_or_else(|| format!("Рядок {}: відсутня закриваюча дужка у '{}'", line_no, expr))?;
-    let op_name = expr[..open].trim();
-    let args = expr[open + 1..close].trim();
+pub type Block = Rc<Vec<Stmt>>;
 
-    match op_name {
-        "const" => {
-            if args.starts_with('"') && args.ends_with('"') && args.len() >= 2 {
-                Ok(NodeOp::Const(Value::Str(args[1..args.len() - 1].to_string())))
-            } else if args == "true" || args == "false" {
-                Ok(NodeOp::Const(Value::Bool(args == "true")))
-            } else if let Ok(n) = args.parse::<i64>() {
-                Ok(NodeOp::Const(Value::Int(n)))
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub line: usize,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug)]
+pub enum Kind {
+    Let(String, Expr),
+    Assign(String, Expr),
+    AssignDim(String, String, Expr),
+    Flow(String, Expr),
+    Sync(String, Expr, Vec<String>),
+    Channel(String, String, Vec<Expr>),
+    Device(Expr),
+    Fn(String, Vec<String>, Block),
+    On(String, Block),
+    If(Expr, Block, Option<Block>),
+    While(Expr, Block),
+    For(String, Expr, Block),
+    Return(Option<Expr>),
+    Break,
+    Expr(Expr),
+}
+
+const KEYWORDS: &[&str] = &[
+    "let", "flow", "sync", "via", "channel", "device", "fn", "on", "if", "else", "while", "for", "in", "return",
+    "break", "true", "false", "nil", "and", "or", "not",
+];
+const SYMS: &[&str] = &[
+    "==", "!=", "<=", ">=", "?{", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "{", "}", "[", "]", ",", ":", "@",
+];
+
+fn lex(src: &str) -> Result<Vec<(Tok, usize)>, String> {
+    let c: Vec<char> = src.chars().collect();
+    let (mut i, mut line, mut out) = (0, 1, Vec::new());
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\n' {
+            line += 1;
+            i += 1;
+        } else if ch.is_whitespace() || ch == '\u{feff}' {
+            i += 1;
+        } else if ch == '#' || (ch == '/' && c.get(i + 1) == Some(&'/')) {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if ch == '"' {
+            let start = line;
+            let mut s = String::new();
+            i += 1;
+            loop {
+                match c.get(i) {
+                    None => return Err(format!("Рядок {}: незакриті лапки", start)),
+                    Some('"') => break,
+                    Some('\\') => {
+                        i += 1;
+                        s.push(match c.get(i) {
+                            Some('n') => '\n',
+                            Some('t') => '\t',
+                            Some('"') => '"',
+                            Some('\\') => '\\',
+                            _ => return Err(format!("Рядок {}: невідома послідовність після \\", line)),
+                        });
+                    }
+                    Some(&x) => {
+                        if x == '\n' {
+                            line += 1;
+                        }
+                        s.push(x)
+                    }
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push((Tok::Lit(Value::Str(s)), line));
+        } else if ch.is_ascii_digit() {
+            let st = i;
+            while i < c.len() && c[i].is_ascii_digit() {
+                i += 1;
+            }
+            let mut float = false;
+            if c.get(i) == Some(&'.') && c.get(i + 1).is_some_and(|x| x.is_ascii_digit()) {
+                float = true;
+                i += 1;
+                while i < c.len() && c[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let t: String = c[st..i].iter().collect();
+            let bad = |_| format!("Рядок {}: завелике число {}", line, t);
+            let v = if float {
+                Value::Float(t.parse().map_err(|_| bad(()))?)
             } else {
-                Err(format!("Рядок {}: некоректна константа '{}'", line_no, args))
+                Value::Int(t.parse().map_err(|_| bad(()))?)
+            };
+            out.push((Tok::Lit(v), line));
+        } else if ch.is_alphabetic() || ch == '_' {
+            let st = i;
+            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '\'') {
+                i += 1;
             }
+            out.push((Tok::Id(c[st..i].iter().collect()), line));
+        } else {
+            let sym = SYMS
+                .iter()
+                .find(|s| s.chars().enumerate().all(|(k, x)| c.get(i + k) == Some(&x)))
+                .ok_or_else(|| format!("Рядок {}: незрозумілий символ '{}'", line, ch))?;
+            i += sym.len();
+            out.push((Tok::Sym(sym), line));
         }
-        "add" => Ok(NodeOp::Add),
-        "concat" => {
-            let sep = args.trim_matches('"').to_string();
-            Ok(NodeOp::Concat(sep))
-        }
-        "hash" => Ok(NodeOp::Hash),
-        "gate" => {
-            let mut require_non_empty = true;
-            let mut max_age_ms = 5_000u64;
-            for kv in split_args(args) {
-                if let Some((k, v)) = kv.split_once('=') {
-                    match k.trim() {
-                        "non_empty" => require_non_empty = v.trim() == "true",
-                        "max_age_ms" => {
-                            max_age_ms = v
-                                .trim()
-                                .parse()
-                                .map_err(|_| format!("Рядок {}: некоректний max_age_ms", line_no))?;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(NodeOp::Gate {
-                require_non_empty,
-                max_age_ms,
-            })
-        }
-        "route" => {
-            let mut label = String::new();
-            let mut sig: Option<String> = None;
-            let mut latency_ms = 100u64;
-            let mut battery_cost = 10u64;
-            for (i, item) in split_args(args).into_iter().enumerate() {
-                if i == 0 && !item.contains('=') {
-                    label = item.trim().trim_matches('"').to_string();
-                } else if let Some((k, v)) = item.split_once('=') {
-                    match k.trim() {
-                        "label" => label = v.trim().trim_matches('"').to_string(),
-                        "sig" => {
-                            let s = v.trim().trim_matches('"').to_string();
-                            if !s.is_empty() {
-                                sig = Some(s);
-                            }
-                        }
-                        "signed" => {
-                            return Err(format!(
-                                "Рядок {}: булеве `signed=...` заборонено у TRIA v0.3 — використовуйте криптографічний `sig=\"...\"`",
-                                line_no
-                            ));
-                        }
-                        "latency" => latency_ms = v.trim().parse().unwrap_or(100),
-                        "battery" => battery_cost = v.trim().parse().unwrap_or(10),
-                        _ => {}
-                    }
-                }
-            }
-            Ok(NodeOp::Route {
-                label,
-                sig,
-                latency_ms,
-                battery_cost,
-            })
-        }
-        "select" => {
-            let mut weight_latency = 10u64;
-            let mut weight_battery = 5u64;
-            for kv in split_args(args) {
-                if let Some((k, v)) = kv.split_once('=') {
-                    match k.trim() {
-                        "w_latency" => weight_latency = v.trim().parse().unwrap_or(10),
-                        "w_battery" => weight_battery = v.trim().parse().unwrap_or(5),
-                        _ => {}
-                    }
-                }
-            }
-            Ok(NodeOp::SelectMin {
-                weight_latency,
-                weight_battery,
-            })
-        }
-        "qselect" => {
-            let mut weight_latency = 10u8;
-            let mut weight_battery = 5u8;
-            for kv in split_args(args) {
-                if let Some((k, v)) = kv.split_once('=') {
-                    match k.trim() {
-                        "w_latency" => {
-                            weight_latency = v.trim().parse::<u64>().unwrap_or(10).min(255) as u8;
-                        }
-                        "w_battery" => {
-                            weight_battery = v.trim().parse::<u64>().unwrap_or(5).min(255) as u8;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(NodeOp::QSelectMin {
-                weight_latency,
-                weight_battery,
-            })
-        }
-        "quant8" => Ok(NodeOp::Quant8),
-        "quant4" => Ok(NodeOp::Quant4),
-        "peer_emit" => Ok(NodeOp::PeerEmit),
-        "peer_recv" => Ok(NodeOp::PeerRecv),
-        "print" => Ok(NodeOp::Print),
-        _ => Err(format!("Рядок {}: невідомий примітив вузла '{}'", line_no, op_name)),
     }
+    out.push((Tok::Eof, line));
+    Ok(out)
 }
 
-fn split_args(s: &str) -> Vec<String> {
+struct P {
+    t: Vec<(Tok, usize)>,
+    i: usize,
+    depth: usize,
+}
+
+pub fn parse(src: &str) -> Result<Block, String> {
+    let mut p = P { t: lex(src)?, i: 0, depth: 0 };
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    for ch in s.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                cur.push(ch);
+    while p.peek() != &Tok::Eof {
+        out.push(p.stmt()?);
+    }
+    Ok(Rc::new(out))
+}
+
+impl P {
+    fn peek(&self) -> &Tok {
+        &self.t[self.i].0
+    }
+    fn line(&self) -> usize {
+        self.t[self.i].1
+    }
+    fn same_line(&self) -> bool {
+        self.i > 0 && self.t[self.i].1 == self.t[self.i - 1].1
+    }
+    fn next(&mut self) -> Tok {
+        let t = self.t[self.i].0.clone();
+        if self.i + 1 < self.t.len() {
+            self.i += 1;
+        }
+        t
+    }
+    fn err<T>(&self, m: &str) -> Result<T, String> {
+        let got = match self.peek() {
+            Tok::Id(s) => s.clone(),
+            Tok::Lit(v) => v.to_string(),
+            Tok::Sym(s) => s.to_string(),
+            Tok::Eof => "кінець файлу".into(),
+        };
+        Err(format!("Рядок {}: {}, а тут '{}'", self.line(), m, got))
+    }
+    fn is(&self, s: &str) -> bool {
+        matches!(self.peek(), Tok::Sym(x) if *x == s)
+    }
+    fn kw(&self, s: &str) -> bool {
+        matches!(self.peek(), Tok::Id(x) if x == s)
+    }
+    fn eat(&mut self, s: &str) -> bool {
+        let y = self.is(s) || self.kw(s);
+        if y {
+            self.next();
+        }
+        y
+    }
+    fn want(&mut self, s: &str) -> Result<(), String> {
+        if self.eat(s) { Ok(()) } else { self.err(&format!("очікувалось '{}'", s)) }
+    }
+    fn name(&mut self) -> Result<String, String> {
+        match self.peek().clone() {
+            Tok::Id(s) if !KEYWORDS.contains(&s.as_str()) => {
+                self.next();
+                Ok(s)
             }
-            ',' if !in_quotes => {
-                if !cur.trim().is_empty() {
-                    out.push(cur.trim().to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
+            _ => self.err("очікувалось ім'я"),
         }
     }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > 100 { self.err("забагато вкладень") } else { Ok(()) }
     }
-    out
+
+    fn block(&mut self) -> Result<Block, String> {
+        self.enter()?;
+        self.want("{")?;
+        let mut out = Vec::new();
+        while !self.is("}") {
+            if self.peek() == &Tok::Eof {
+                return self.err("очікувалось '}'");
+            }
+            out.push(self.stmt()?);
+        }
+        self.next();
+        self.depth -= 1;
+        Ok(Rc::new(out))
+    }
+
+    fn stmt(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
+        let kind = self.kind()?;
+        if self.same_line() && !self.is("}") && self.peek() != &Tok::Eof {
+            return self.err("кожна інструкція має бути з нового рядка");
+        }
+        Ok(Stmt { line, kind })
+    }
+
+    fn kind(&mut self) -> Result<Kind, String> {
+        let word = match self.peek() {
+            Tok::Id(s) => s.clone(),
+            _ => String::new(),
+        };
+        if KEYWORDS.contains(&word.as_str()) && !["true", "false", "nil", "not"].contains(&word.as_str()) {
+            self.next();
+        }
+        Ok(match word.as_str() {
+            "let" | "flow" => {
+                let n = self.name()?;
+                self.want("=")?;
+                let e = self.expr()?;
+                if word == "let" { Kind::Let(n, e) } else { Kind::Flow(n, e) }
+            }
+            "sync" => {
+                let n = self.name()?;
+                self.want("=")?;
+                let e = self.expr()?;
+                self.want("via")?;
+                let mut ch = vec![self.name()?];
+                while self.eat(",") {
+                    ch.push(self.name()?);
+                }
+                Kind::Sync(n, e, ch)
+            }
+            "channel" => {
+                let n = self.name()?;
+                self.want("=")?;
+                let k = self.name()?;
+                self.want("(")?;
+                Kind::Channel(n, k, self.list(")")?)
+            }
+            "device" => Kind::Device(self.expr()?),
+            "fn" => {
+                let n = self.name()?;
+                self.want("(")?;
+                let mut ps = Vec::new();
+                while !self.eat(")") {
+                    ps.push(self.name()?);
+                    if !self.is(")") {
+                        self.want(",")?;
+                    }
+                }
+                Kind::Fn(n, ps, self.block()?)
+            }
+            "on" => {
+                let n = self.name()?;
+                Kind::On(n, self.block()?)
+            }
+            "if" => {
+                let c = self.expr()?;
+                let a = self.block()?;
+                let b = if self.eat("else") {
+                    if self.kw("if") {
+                        self.enter()?;
+                        let s = self.stmt()?;
+                        self.depth -= 1;
+                        Some(Rc::new(vec![s]))
+                    } else {
+                        Some(self.block()?)
+                    }
+                } else {
+                    None
+                };
+                Kind::If(c, a, b)
+            }
+            "while" => {
+                let c = self.expr()?;
+                Kind::While(c, self.block()?)
+            }
+            "for" => {
+                let n = self.name()?;
+                self.want("in")?;
+                let e = self.expr()?;
+                Kind::For(n, e, self.block()?)
+            }
+            "return" => {
+                let none = !self.same_line() || self.is("}") || self.peek() == &Tok::Eof;
+                Kind::Return(if none { None } else { Some(self.expr()?) })
+            }
+            "break" => Kind::Break,
+            _ => {
+                let e = self.expr()?;
+                if self.is("=") {
+                    self.next();
+                    let rhs = self.expr()?;
+                    match e {
+                        Expr::Var(n) => Kind::Assign(n, rhs),
+                        Expr::Dim(n, d) => Kind::AssignDim(n, d, rhs),
+                        _ => return self.err("присвоїти можна лише імені або виміру (x@вимір)"),
+                    }
+                } else {
+                    Kind::Expr(e)
+                }
+            }
+        })
+    }
+
+    fn list(&mut self, close: &str) -> Result<Vec<Expr>, String> {
+        let mut v = Vec::new();
+        while !self.eat(close) {
+            v.push(self.expr()?);
+            if !self.is(close) {
+                self.want(",")?;
+            }
+        }
+        Ok(v)
+    }
+
+    fn expr(&mut self) -> Result<Expr, String> {
+        self.enter()?;
+        let e = self.bin(0)?;
+        self.depth -= 1;
+        Ok(e)
+    }
+
+    fn bin(&mut self, lvl: usize) -> Result<Expr, String> {
+        const L: &[&[&str]] = &[
+            &["or"],
+            &["and"],
+            &["==", "!=", "<=", ">=", "<", ">"],
+            &["+", "-"],
+            &["*", "/", "%"],
+        ];
+        if lvl == L.len() {
+            return self.unary();
+        }
+        let mut a = self.bin(lvl + 1)?;
+        // Оператор має стояти в тому ж рядку, що й лівий операнд
+        while let Some(op) = L[lvl].iter().find(|o| self.same_line() && (self.is(o) || self.kw(o))) {
+            self.next();
+            a = Expr::Bin(op, Box::new(a), Box::new(self.bin(lvl + 1)?));
+        }
+        Ok(a)
+    }
+
+    fn unary(&mut self) -> Result<Expr, String> {
+        for op in ["-", "not"] {
+            if self.eat(op) {
+                self.enter()?;
+                let e = self.unary()?;
+                self.depth -= 1;
+                return Ok(Expr::Un(op, Box::new(e)));
+            }
+        }
+        let mut e = self.atom()?;
+        while self.is("[") && self.same_line() {
+            self.next();
+            let i = self.expr()?;
+            self.want("]")?;
+            e = Expr::Index(Box::new(e), Box::new(i));
+        }
+        Ok(e)
+    }
+
+    fn atom(&mut self) -> Result<Expr, String> {
+        if self.eat("(") {
+            let e = self.expr()?;
+            self.want(")")?;
+            return Ok(e);
+        }
+        if self.eat("[") {
+            return Ok(Expr::List(self.list("]")?));
+        }
+        if self.eat("?{") {
+            let mut v = Vec::new();
+            while !self.eat("}") {
+                let a = self.expr()?;
+                self.want(":")?;
+                v.push((a, self.expr()?));
+                if !self.is("}") {
+                    self.want(",")?;
+                }
+            }
+            return Ok(Expr::Maybe(v));
+        }
+        for (k, v) in [("true", Value::Bool(true)), ("false", Value::Bool(false)), ("nil", Value::Nil)] {
+            if self.eat(k) {
+                return Ok(Expr::Lit(v));
+            }
+        }
+        if let Tok::Lit(v) = self.peek().clone() {
+            self.next();
+            return Ok(Expr::Lit(v));
+        }
+        let n = match self.name() {
+            Ok(n) => n,
+            Err(_) => return self.err("очікувався вираз"),
+        };
+        if self.is("(") && self.same_line() {
+            self.next();
+            return Ok(Expr::Call(n, self.list(")")?));
+        }
+        if self.eat("@") {
+            // Після @ дозволене й ключове слово: alert@via
+            let Tok::Id(d) = self.peek().clone() else { return self.err("очікувалась назва виміру") };
+            self.next();
+            return Ok(Expr::Dim(n, d));
+        }
+        Ok(Expr::Var(n))
+    }
 }

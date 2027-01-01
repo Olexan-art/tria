@@ -1,0 +1,209 @@
+use tria::{channel::*, interp::Interp, parser::parse, value::Value, wire::*};
+
+fn run(s: &str) -> Result<Vec<String>, String> {
+    let mut i = Interp::new(Some(b"k".to_vec()));
+    i.capture = Some(vec![]);
+    i.run(&parse(s)?)?;
+    Ok(i.capture.unwrap())
+}
+fn out(s: &str) -> String {
+    run(s).unwrap().join("|")
+}
+fn pkt(v: Value) -> Packet {
+    Packet { name: 1, clock: 2, sender: 3, value: v }
+}
+
+#[test]
+fn basics() {
+    assert_eq!(out("print(1 + 2 * 3, 7 / 2, 7 % 4, \"a\" + 1)"), "7 3.5 3 a1");
+    assert_eq!(out("fn f(n) {\nif n < 2 { return n }\nreturn f(n-1) + f(n-2)\n}\nprint(f(15))"), "610");
+    assert_eq!(out("let s = 0\nfor i in range(0,5) {\nif i == 3 { break }\ns = s + i\n}\nprint(s)"), "3");
+    assert_eq!(out("let x = 1\nfn g() {\nlet x = 5\nx = 6\nreturn x\n}\nprint(g(), x)"), "6 1");
+    assert_eq!(out("let a = 2\nif a == 1 { print(1) } else if a == 2 { print(2) } else { print(3) }"), "2");
+}
+#[test]
+fn errors_not_panics() {
+    for s in ["let = 1", ")(", "print(", "\"", "1 / 0", "x = 1", "[1][5]", "9223372036854775807 + 1", "if 1 {}", "}",
+        "fn f() { return f() }\nf()", "flow a = b\nflow b = a\nprint(a)", "let a = 1 let b = 2", "?{}", "return 1",
+        "let a = 1\non a { a = a + 1 }\na = 2", "99999999999999999999", "-", "collapse()"] {
+        let s = s.to_string();
+        let r = std::thread::Builder::new().stack_size(512 << 20).spawn(move || run(&s).map_err(|e| (s, e))).unwrap().join().unwrap();
+        let (s, e) = r.expect_err("мала бути помилка");
+        assert!(e.starts_with("Рядок "), "{s}: {e}");
+    }
+    for s in ["(", "-", "[", "if true {"] {
+        let src = s.repeat(50_000);
+        let t = std::thread::Builder::new().stack_size(512 << 20).spawn(move || run(&src).is_err());
+        assert!(t.unwrap().join().unwrap());
+    }
+}
+#[test]
+fn flow_and_on() {
+    assert_eq!(out("print(y)\nlet q = 0\nflow y = 5"), "5");
+    assert_eq!(out("let a = 1\nflow b = a * 2\non b { print(b) }\na = 4\na = 4\na = 5"), "8|10");
+}
+#[test]
+fn maybe() {
+    assert_eq!(out("let d = ?{1:1, 2:1}\nprint(chance(d + d == 3))"), "0.5");
+    assert_eq!(out("print(likely(?{\"a\": 1, \"b\": 9}))"), "b");
+    assert!(run("if ?{true:1, false:1} { }").is_err());
+    let n: i64 = out("let n = 0\nfor i in range(0, 10000) { n = n + collapse(?{1: 30, 0: 70}) }\nprint(n)").parse().unwrap();
+    assert!((2700..3300).contains(&n), "{n}");
+}
+#[test]
+fn hmac_vector() {
+    let h: String = hmac(b"Jefe", b"what do ya want for nothing?").iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(h, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+}
+#[test]
+fn packet_roundtrip_and_tamper() {
+    for v in [Value::Nil, Value::Int(i64::MIN), Value::Int(-1), Value::Float(1.5), Value::Str("Ї".into()),
+        Value::List(vec![Value::Bool(true), Value::Int(300)])] {
+        let p = pkt(v);
+        let b = seal(&p, b"k").unwrap();
+        assert_eq!(open(&b, b"k"), Some(p));
+        assert_eq!(open(&b, b"other"), None);
+        for i in 0..b.len() * 8 {
+            let mut x = b.clone();
+            x[i / 8] ^= 1 << (i % 8);
+            assert_eq!(open(&x, b"k"), None);
+        }
+    }
+}
+#[test]
+fn sound_survives_noise_offset_and_other_rate() {
+    let d = seal(&pkt(Value::Str("Укриття відкрито".into())), b"k").unwrap();
+    let clean = modulate(&frame_bits(&d).unwrap());
+    let mut r = 12345u32;
+    let mut noise = || {
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        (r as f64 / u32::MAX as f64 - 0.5) * 16000.0
+    };
+    let mut s: Vec<f64> = (0..777).map(|_| noise()).collect();
+    s.extend(clean.iter().map(|&x| x as f64 + noise()));
+    assert!(demodulate(&s, 16000.0).contains(&d));
+    let n = clean.len() * 441 / 160;
+    let up: Vec<f64> = (0..n).map(|i| clean[i * 160 / 441] as f64).collect();
+    assert!(demodulate(&up, 44100.0).contains(&d));
+}
+#[test]
+fn all_channels_relay_quant_and_junk() {
+    let dir = std::env::temp_dir().join(format!("tria5_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = |n: &str| dir.join(n).to_str().unwrap().replace('\\', "/");
+    // B слухає UDP і ретранслює звуком та світлом; C і D не мають UDP
+    let b = format!("channel n = udp(\"127.0.0.1:19512\")\nchannel s = sound(\"{}\", \"{}\")\nchannel l = light(\"{}\", \"{}\")\nsync a = 0 via n, s, l\non a {{ print(a@via, len(dequant(a))) }}\nlisten(2)", f("s.wav"), f("x"), f("l"), f("x"));
+    let h = std::thread::spawn(move || out(&b));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"junk", "127.0.0.1:19512").unwrap();
+    out("channel n = udp(\"127.0.0.1:19511\", \"127.0.0.1:19512\")\nsync a = 0 via n\na = quant4([1, 2, 3, 4, 5, 6, 7])\nlisten(0)");
+    assert_eq!(h.join().unwrap(), "n 7");
+    for (k, file) in [("sound", "s.wav"), ("light", "l")] {
+        let p = format!("channel c = {k}(\"{}\", \"{}\")\nsync a = 0 via c\non a {{ print(a@via, len(dequant(a))) }}\nlisten(0)", f("x"), f(file));
+        assert_eq!(out(&p), "c 7");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+#[test]
+fn key_required() {
+    let mut i = Interp::new(None);
+    assert!(i.run(&parse("channel c = light(\"a\", \"b\")\nsync x = 1 via c").unwrap()).is_err());
+}
+
+#[test]
+fn universal_dimensions() {
+    let res = out(
+        "let x = 10\n\
+         x@trust = 95\n\
+         x@місто = \"Київ\"\n\
+         x = 20\n\
+         x = 30\n\
+         print(x, x@prev, x@ver, x@trust, x@місто, len(x@history), x@time > 0)\n\
+         print(x@dims)",
+    );
+    let lines: Vec<&str> = res.split('|').collect();
+    assert_eq!(lines[0], "30 20 3 95 Київ 3 true");
+    assert!(lines[1].contains("trust") && lines[1].contains("місто") && lines[1].contains("history"));
+
+    // Read-only built-in dimensions cannot be overwritten
+    for ro in ["time", "ver", "prev", "history", "dims", "from", "via"] {
+        assert!(run(&format!("let x = 1\nx@{ro} = 2")).is_err(), "{ro} should be read-only");
+    }
+
+    // History is bounded to 64 entries
+    assert_eq!(out("let h = 0\nfor i in range(0, 100) { h = i }\nprint(len(h@history), h@prev, h@ver)"), "64 98 101");
+}
+
+#[test]
+fn first_class_quant_math() {
+    let res = out(
+        "let q8 = quant8([0, 10, 20, 30])\n\
+         let q4 = quant4([1, 2, 3, 4])\n\
+         print(len(q8), len(q4), qmin(q8), qmax(q8))\n\
+         print(q8[0], q8[3], qsum(q8), qmean(q8))",
+    );
+    let lines: Vec<&str> = res.split('|').collect();
+    assert_eq!(lines[0], "4 4 0 30");
+    assert_eq!(lines[1], "0 30 60 15");
+
+    // qdot Q8xQ8, Q4xQ4, Q8xQ4
+    let d88: f64 = out("let a = quant8([1, 2, 3, 4])\nlet b = quant8([10, 20, 30, 40])\nprint(qdot(a, b))")
+        .parse()
+        .unwrap();
+    assert!((d88 - 300.0).abs() < 0.5, "d88={d88}");
+
+    let d44: f64 = out("let a = quant4([1, 2, 3, 4, 5])\nlet b = quant4([2, 2, 2, 2, 2])\nprint(qdot(a, b))")
+        .parse()
+        .unwrap();
+    assert!((d44 - 30.0).abs() < 0.5, "d44={d44}");
+
+    // Vector scaling (positive and negative) and addition
+    let scaled: f64 = out("let a = quant8([0, 5, 10])\nlet b = a * -2\nprint(qmin(b) + qmax(b) + b[1])")
+        .parse()
+        .unwrap();
+    assert!((scaled - (-30.0)).abs() < 0.5, "scaled={scaled}");
+
+    let added: f64 = out("let a = quant8([1, 2, 3])\nlet b = quant8([4, 5, 6])\nprint(qsum(a + b))")
+        .parse()
+        .unwrap();
+    assert!((added - 21.0).abs() < 0.5, "added={added}");
+
+    // linspace & zeros
+    assert_eq!(out("print(len(zeros(5)), len(linspace(0, 10, 11)))"), "5 11");
+    assert!(run("let a = quant8([1, 2])\nlet b = quant8([1, 2, 3])\nqdot(a, b)").is_err());
+}
+
+#[test]
+fn superposition_expect_and_entropy() {
+    let e: f64 = out("let x = ?{ 10: 1, 20: 3 }\nprint(expect(x))").parse().unwrap();
+    assert!((e - 17.5).abs() < 1e-9, "e={e}");
+
+    let h_fair: f64 = out("let coin = ?{ 0: 1, 1: 1 }\nprint(entropy(coin))").parse().unwrap();
+    assert!((h_fair - 1.0).abs() < 1e-9, "h_fair={h_fair}");
+
+    let h_det: f64 = out("print(entropy(42))").parse().unwrap();
+    assert_eq!(h_det, 0.0);
+}
+
+#[test]
+fn fast_range_loop_edge_cases() {
+    // Return from inside range loop + local let isolation per iteration
+    assert_eq!(
+        out("fn find_first(limit) {\n\
+             let acc = 0\n\
+             for i in range(0, limit) {\n\
+               let doubled = i * 2\n\
+               acc = acc + doubled\n\
+               if i == 4 { return acc }\n\
+             }\n\
+             return -1\n\
+             }\n\
+             print(find_first(10), find_first(2))"),
+        "20 -1"
+    );
+    // Empty range
+    assert_eq!(out("let s = 7\nfor i in range(5, 2) { s = 99 }\nprint(s)"), "7");
+}
+

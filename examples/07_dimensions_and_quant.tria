@@ -1,0 +1,30 @@
+# TRIA v0.6 — Багатовимірні змінні, суперпозиція та першокласне квантування
+
+# 1. Кожна змінна автоматично живе у вимірах часу та історії
+let temp = 18.5
+temp@unit = "°C"
+temp@geo = "Київ"
+temp@trust = 98
+
+temp = 19.2
+temp = 20.0
+
+print("Зараз:", temp, temp@unit, "| було:", temp@prev, "| версія:", temp@ver)
+print("Гео:", temp@geo, "| довіра:", temp@trust, "| виміри:", temp@dims)
+print("Історія:", temp@history)
+
+# 2. Суперпозиція (?{...}) з математичним сподіванням та ентропією
+let forecast = ?{ 18: 20, 20: 50, 24: 30 }
+print("Очікувана температура:", expect(forecast))
+print("Ентропія прогнозу (біт):", entropy(forecast))
+print("Ймовірність >= 20°C:", chance(forecast >= 20))
+
+# 3. Першокласне квантування (Q8 / Q4) — математика прямо по стиснених векторах
+let a = quant8(linspace(0, 10, 1000))
+let b = quant8(linspace(1, 2, 1000))
+let c = a * 2 + b
+
+print("Довжина a:", len(a), "| розмір у байтах:", size(a))
+print("a[0] =", a[0], "| a[999] =", a[999])
+print("qmean(a) =", qmean(a), "| qdot(a, b) =", qdot(a, b))
+print("qmean(a*2 + b) =", qmean(c))

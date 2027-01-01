@@ -1,0 +1,5 @@
+device "Планшет В"
+channel air = sound("unused.wav", "alert.wav")
+sync alert = "" via air
+on alert { print("Отримано:", alert, "| канал", alert@via, "| від", alert@from) }
+listen(1)

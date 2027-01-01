@@ -1,0 +1,274 @@
+# TRIA Language Specification (v0.6)
+
+> **Audience:** Human developers and AI coding agents.
+> Read this specification to write valid, idiomatic, bug-free `.tria` programs on the first try.
+
+---
+
+## 1. Overview
+
+**TRIA** is a standalone, dynamically typed, multi-dimensional programming language with a zero-dependency Rust runtime (`tria`).
+
+Its four core pillars are:
+1. **Standard Expressive Core:** Variables (`let`), functions (`fn`), loops (`for`, `while`), conditionals (`if`/`else if`/`else`), lists, Unicode identifiers (`температура`, `місто`), REPL, and `.tria` scripts.
+2. **Multi-Dimensional Variables (`@dim`):** Every top-level variable carries built-in temporal/history dimensions (`@time`, `@ver`, `@prev`, `@history`, `@dims`) plus arbitrary user-defined dimensions (`x@trust = 95`, `x@geo = "Київ"`).
+3. **First-Class Quantization (`TQ8` / `TQ4`):** Numeric vectors can be compressed into 8-bit (`quant8`) or 4-bit (`quant4`) blocks and operated on directly (`q[i]`, `len(q)`, `qdot`, `qsum`, `qmean`, `qmin`, `qmax`, `q1 + q2`, `q * k`) without unpacking to a list.
+4. **Probabilistic Superposition (`?{...}`):** Uncertain values hold weighted states simultaneously; arithmetic and comparison operators lift automatically across all states (`d + d`), with `expect()`, `entropy()`, `chance()`, `likely()`, and `collapse()`.
+
+TRIA also includes reactive dataflow (`flow`, `on`) and optional multi-channel state synchronization (`channel`, `sync`, `listen`).
+
+---
+
+## 2. CLI Usage
+
+```bash
+tria run <file.tria>     # Execute a TRIA source file
+tria repl                # Start interactive REPL
+```
+
+---
+
+## 3. Lexical Rules & Grammar (EBNF)
+
+### 3.1 Lexical Rules
+- **Comments:** `#` to end of line.
+- **Line-Oriented Statements:** **Exactly ONE statement per line.** Semicolons are NOT used. Writing `let a = 1 let b = 2` on one line is a syntax error.
+- **Identifiers:** Start with an alphabetic Unicode character or `_`, followed by alphanumeric Unicode characters or `_`. Cyrillic and other Unicode scripts are fully supported.
+- **Reserved Keywords:**
+  `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`
+- **Literals:**
+  - `int`: 64-bit signed integer (`0`, `42`, `-7`). Overflow raises a runtime error.
+  - `float`: 64-bit IEEE-754 float (`3.14`, `0.5`).
+  - `bool`: `true`, `false`.
+  - `nil`: `nil`.
+  - `str`: double-quoted UTF-8 string (`"hello\n"`, escapes: `\n`, `\r`, `\t`, `\"`, `\\`).
+
+### 3.2 Formal Grammar (EBNF)
+
+```ebnf
+program     = { stmt } EOF ;
+block       = "{" { stmt } "}" ;
+
+stmt        = "let" IDENT "=" expr
+            | "flow" IDENT "=" expr
+            | "sync" IDENT "=" expr "via" IDENT { "," IDENT }
+            | "channel" IDENT "=" IDENT "(" [ expr_list ] ")"
+            | "device" expr
+            | "fn" IDENT "(" [ param_list ] ")" block
+            | "on" IDENT block
+            | "if" expr block [ "else" ( "if" expr block ... | block ) ]
+            | "while" expr block
+            | "for" IDENT "in" expr block
+            | "return" [ expr ]
+            | "break"
+            | IDENT "=" expr
+            | IDENT "@" IDENT "=" expr
+            | expr ;
+
+expr_list   = expr { "," expr } ;
+param_list  = IDENT { "," IDENT } ;
+
+expr        = or_expr ;
+or_expr     = and_expr { "or" and_expr } ;
+and_expr    = eq_expr  { "and" eq_expr } ;
+eq_expr     = cmp_expr { ( "==" | "!=" ) cmp_expr } ;
+cmp_expr    = add_expr { ( "<" | ">" | "<=" | ">=" ) add_expr } ;
+add_expr    = mul_expr { ( "+" | "-" ) mul_expr } ;
+mul_expr    = unary    { ( "*" | "/" | "%" ) unary } ;
+unary       = ( "-" | "not" ) unary | postfix ;
+postfix     = primary { "(" [ expr_list ] ")" | "[" expr "]" } ;
+
+primary     = INT | FLOAT | STR | "true" | "false" | "nil"
+            | IDENT [ "@" IDENT ]
+            | "(" expr ")"
+            | "[" [ expr_list ] "]"
+            | "?{" expr ":" expr { "," expr ":" expr } "}" ;
+```
+
+### 3.3 Operator Precedence (Lowest to Highest)
+1. `or` (short-circuiting on `bool`)
+2. `and` (short-circuiting on `bool`)
+3. `==`, `!=`
+4. `<`, `>`, `<=`, `>=`
+5. `+`, `-`
+6. `*`, `/`, `%`
+7. Unary `-`, `not`
+8. Function call `f(...)`, Indexing `a[i]`
+9. Dimension access `x@dim`
+
+---
+
+## 4. Type System
+
+| Type (`type(v)`) | Description | Examples |
+|---|---|---|
+| `int` | 64-bit signed integer (checked arithmetic; overflow = error) | `0`, `-42`, `1000` |
+| `float` | 64-bit floating-point | `3.14`, `7 / 2` (`3.5`) |
+| `bool` | Boolean | `true`, `false` |
+| `str` | UTF-8 string | `"Київ"`, `"a" + 1` (`"a1"`) |
+| `nil` | Absence of value | `nil` |
+| `list` | Dynamic heterogeneous list | `[1, "a", true]` |
+| `maybe` | Weighted probability distribution (max 64 states, normalized to sum 1.0) | `?{ "sun": 70, "rain": 30 }` |
+| `quant` | Compact 8-bit (`TQ8`) or 4-bit (`TQ4`) affine-quantized numeric vector (max 65,536 elements) | `quant8([1, 2, 3])` |
+
+**Division note:** `/` always returns `float` (`7 / 2 == 3.5`). Division or modulo by `0` raises a runtime error.
+**String concatenation:** `+` with either operand as `str` converts the other operand to string and concatenates (`"v=" + 1` -> `"v=1"`).
+
+---
+
+## 5. Multi-Dimensional Variables (`@dim`)
+
+Every top-level variable declared with `let`, `flow`, or `sync` has orthogonal dimensions accessed via `name@dim`.
+
+### 5.1 Built-in Read-Only Dimensions
+| Dimension | Type | Meaning |
+|---|---|---|
+| `x@time` | `int` | Unix timestamp in **milliseconds** of the last write to `x`. *(On `sync` variables: logical hybrid clock `u32`)* |
+| `x@ver` | `int` | Monotonic write version counter (starts at `1` on declaration, increments on every assignment). |
+| `x@prev` | `any` | Value of `x` immediately before the last write (`nil` if never mutated). |
+| `x@history` | `list` | Bounded chronological list of up to the last **64** values of `x` (oldest first, current last). |
+| `x@dims` | `list[str]` | Sorted list of all available dimension names on `x` (built-in + custom). |
+| `x@from` | `str` | *(Only on `sync` variables)* 16-bit hex sender device ID, e.g. `"#a1b2"`. |
+| `x@via` | `str` | *(Only on `sync` variables)* Channel name through which the latest value arrived (`"local"`, `"net"`, etc.). |
+
+### 5.2 Custom Writable Dimensions
+Any custom dimension can be attached to a top-level variable (`let`, `flow`, `sync`) using `x@dim = expr`:
+
+```tria
+let temp = 18.5
+temp@unit = "°C"
+temp@geo = "Київ"
+temp@trust = 98
+
+temp = 20.0
+print(temp, temp@prev, temp@ver, temp@unit, temp@trust)
+# Output: 20 18.5 2 °C 98
+```
+
+- Assigning to a built-in read-only dimension (`time`, `ver`, `prev`, `history`, `dims`, `from`, `via`) raises a runtime error.
+- Reading an unset custom dimension raises a runtime error.
+
+---
+
+## 6. First-Class Quantization (`TQ8` / `TQ4`)
+
+Quantized vectors store `f32` arrays using affine min/max quantization:
+- **`quant8(list)` (`TQ8`):** 16-byte header + `N` bytes (4× smaller than `f32`, ~0.2% max error).
+- **`quant4(list)` (`TQ4`):** 16-byte header + `ceil(N / 2)` bytes (8× smaller than `f32`, ~3.3% max error).
+- Maximum vector length: `65,536` elements. `NaN` and `±Inf` are rejected.
+
+### 6.1 Operations Directly on `quant` Values
+All math operations below execute directly on the compressed `TQ8`/`TQ4` buffer in Rust without decoding to a `list`:
+
+| Operation | Signature | Complexity | Description |
+|---|---|---|---|
+| `quant8(list)` | `list[num] -> quant` | `O(N)` | Encode numeric list to 8-bit `TQ8` |
+| `quant4(list)` | `list[num] -> quant` | `O(N)` | Encode numeric list to 4-bit `TQ4` |
+| `dequant(q)` | `quant -> list[float]` | `O(N)` | Decode back to float list |
+| `len(q)` | `quant -> int` | `O(1)` | Number of elements |
+| `size(q)` | `quant -> int` | `O(1)` | Wire/serialized byte size |
+| `q[i]` | `quant[int] -> float` | `O(1)` | Direct indexed read |
+| `qmin(q)` / `qmax(q)` | `quant -> float` | `O(1)` | Minimum / maximum value |
+| `qsum(q)` / `qmean(q)` | `quant -> float` | `O(N)` | Sum / arithmetic mean (integer inner loop) |
+| `qdot(a, b)` | `(quant, quant) -> float` | `O(N)` | Exact integer-reduced dot product on compressed blocks |
+| `a + b` | `quant + quant -> quant` | `O(N)` | Elementwise addition (returns Q8 if either is Q8, else Q4) |
+| `q * k` / `k * q` | `quant * num -> quant` | `O(1)` (`k >= 0`) / `O(N)` (`k < 0`) | Exact affine scalar multiplication |
+| `linspace(a, b, n)` | `(num, num, int) -> list[float]` | `O(N)` | `n` evenly spaced floats from `a` to `b` |
+| `zeros(n)` | `int -> list[float]` | `O(N)` | `n` zeros (`0.0`) |
+
+---
+
+## 7. Probabilistic Superposition (`maybe`)
+
+A `maybe` literal `?{ v1: w1, v2: w2, ... }` creates a normalized probability distribution (weights must be `>= 0`, total weight `> 0`, max `64` distinct states).
+
+### 7.1 Automatic Lifting
+Unary (`-`, `not`) and binary (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `>`, `<=`, `>=`, `and`, `or`) operators automatically apply across all state combinations and merge equal outcomes by summing their probabilities:
+
+```tria
+let d = ?{ 1: 1, 2: 1 }
+let sum = d + d          # ?{ 2: 25%, 3: 50%, 4: 25% }
+print(chance(sum == 3))  # 0.5
+```
+
+### 7.2 Observation & Information Theory Functions
+- `collapse(m)`: Samples one concrete value according to the distribution (uses deterministic PRNG seedable via `seed(n)`). On non-`maybe`, returns `m`.
+- `likely(m)`: Returns the highest-probability value. On non-`maybe`, returns `m`.
+- `chance(m)` / `chance(m, target)`: Returns probability (`float` in `0.0..=1.0`) of `true` (1-arg form) or `target` (2-arg form).
+- `expect(m)`: Expected value $\mathbb{E}[m] = \sum v_i p_i$ (requires numeric states).
+- `entropy(m)`: Shannon entropy $H(m) = -\sum p_i \log_2(p_i)$ in bits (`0.0` for deterministic values).
+
+**Control-flow safety:** Using an unresolved `maybe` directly as the condition of `if` or `while` is a runtime error. Explicitly use `collapse(...)`, `likely(...)`, or `chance(...) > threshold`.
+
+---
+
+## 8. Reactive Dataflow (`flow` and `on`)
+
+- **`flow name = expr`** (top-level only): Declares a lazy reactive binding. Every time `name` is read, `expr` is evaluated against current state. Cyclic `flow` dependencies are detected and raise a runtime error. Functions and flows are hoisted across the file.
+- **`on name { ... }`** (top-level only): Registers an observer that runs whenever top-level variable or flow `name` changes value. Infinite mutual `on` loops are aborted after 1000 rounds with an error.
+
+```tria
+let a = 1
+flow b = a * 2
+on b { print("b changed to", b) }
+a = 4   # prints: b changed to 8
+a = 4   # no change -> silent
+a = 5   # prints: b changed to 10
+```
+
+---
+
+## 9. Built-in Functions Reference
+
+| Function | Arguments | Return | Notes |
+|---|---|---|---|
+| `print(...)` | any count | `nil` | Prints space-separated values + newline |
+| `len(x)` | `list \| str \| quant` | `int` | Character count for `str`, element count for `list`/`quant` |
+| `size(v)` | any | `int` | Wire-encoded byte size of value |
+| `push(list, v)` | `(list, any)` | `list` | Returns a new list with `v` appended (immutable) |
+| `range(a, b)` | `(int, int)` | `list[int]` | Half-open `[a, b)`, max 10M. Zero-alloc fast path in `for i in range(a, b)` |
+| `zeros(n)` | `int` | `list[float]` | `n` floats `0.0` (max 65,536) |
+| `linspace(a, b, n)` | `(num, num, int)` | `list[float]` | `n` evenly spaced floats in `[a, b]` (max 65,536) |
+| `text(v)` | any | `str` | String representation |
+| `type(v)` | any | `str` | Type name (`"int"`, `"float"`, `"bool"`, `"str"`, `"nil"`, `"list"`, `"maybe"`, `"quant"`) |
+| `now()` | none | `int` | Current Unix timestamp in seconds |
+| `now_ms()` | none | `int` | Current Unix timestamp in milliseconds |
+| `seed(n)` | `int` | `nil` | Seed the PRNG used by `collapse()` |
+| `quant8(l)` / `quant4(l)` | `list[num]` | `quant` | 8-bit / 4-bit quantization |
+| `dequant(q)` | `quant` | `list[float]` | Decode quantized vector |
+| `qdot(a, b)` | `(quant, quant)` | `float` | Fast integer-reduced dot product |
+| `qsum(q)` / `qmean(q)` | `quant` | `float` | Sum / mean directly on compressed buffer |
+| `qmin(q)` / `qmax(q)` | `quant` | `float` | Min / max in `O(1)` |
+| `collapse(m)` | `maybe \| any` | `any` | Sample one state |
+| `likely(m)` | `maybe \| any` | `any` | Most probable state |
+| `chance(m [, x])` | `(any [, any])` | `float` | Probability of `true` or `x` |
+| `expect(m)` | `maybe[num] \| num` | `float` | Expected value |
+| `entropy(m)` | `maybe \| any` | `float` | Shannon entropy in bits |
+| `listen(sec)` | `num` | `nil` | Poll sync channels for `sec` seconds |
+
+---
+
+## 10. Optional Multi-Channel Sync
+
+TRIA also supports optional CRDT-synced variables across heterogeneous channels (`udp`, `sound`, `light`) when `TRIA_KEY` is set in the environment:
+
+```tria
+channel net = udp("127.0.0.1:9101", "127.0.0.1:9102")
+sync alert = "" via net
+alert = "Ready"
+listen(1)
+```
+
+---
+
+## 11. Strict Rules & Common Pitfalls for AI Agents
+
+1. **One statement per line.** Never put two statements on the same line (`let a = 1 let b = 2` is invalid).
+2. **No semicolons.** Do not terminate statements with `;`.
+3. **Declare before assigning.** `x = 1` fails unless `let x = ...` (or `sync x = ...`) was declared first.
+4. **Top-level declarations only.** `fn`, `flow`, `on`, `sync`, `channel` are only allowed at the top level (never nested inside functions or blocks).
+5. **Immutable `push`.** `push(xs, v)` returns a new list; write `xs = push(xs, v)`. For large numeric vectors, prefer `linspace(a, b, n)` or `zeros(n)` to avoid `O(N^2)` copying.
+6. **Strict booleans in conditions.** `if 1 {}` and `if ?{true: 1, false: 1} {}` are errors; conditions must evaluate to `bool`.
+7. **Read-only built-in dimensions.** Never assign to `x@time`, `x@ver`, `x@prev`, `x@history`, `x@dims`, `x@from`, or `x@via`.
+8. **Use `for i in range(a, b)` for tight loops.** It runs on a zero-allocation fast path in the runtime.
+9. **Max recursion depth:** 2000 frames.

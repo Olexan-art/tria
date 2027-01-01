@@ -1,33 +1,81 @@
-# TRIA v0.4 — Мінімальна Нелінійна Мова з Квантуванням та 3D-Крипто Зв'язком
+# TRIA v0.6 — Багатовимірна мова програмування з першокласним квантуванням
 
-> **Нелінійний граф вузлів + Квантування даних і Потенціалів (Q8/Q4/3B) + Автоматичний 3D-крипто зв'язок між пристроями.**  
-> Нуль зовнішніх залежностей, чистий Rust-рушій (`tria` / `tria.exe`), 0 попереджень `clippy`.
+Окрема мова з власним синтаксисом, REPL і швидким Rust-рушієм без зовнішніх залежностей.
 
-## Що закладено у `TRIA v0.4`
+> **Повна специфікація для розробників та AI-агентів:** [`LANGUAGE_SPEC.md`](LANGUAGE_SPEC.md) (формальна EBNF-граматика, типи, виміри `@dim`, квантована математика, суперпозиція, правила та типові помилки).
 
-1. **Справжня нелінійна модель виконання (`src/parser.rs`, `src/ir.rs`, `src/engine.rs`):**
-   - Програма `.tria` — це ациклічний **граф вузлів і потоків (`->`)** (перевірка циклів алгоритмом Кана під час `check`, явний звіт `unexecuted_nodes` без тихого успіху).
-   - Реальна криптографічна перевірка маршрутів `sig="..."` через `TRIA_TRUST_KEY` (булеве `signed=true` заборонено, порівняння за сталий час `ct_eq`).
-2. **Квантування даних і Потенціалів (`src/quant.rs`):**
-   - `quant8()` (`TQ8`, 4x стиснення) та `quant4()` (`TQ4`, 8x стиснення, 2 значення в 1 байті) із захистом від `NaN`/`Inf`, `f32`-переповнення `span`, непарних довжин і квотами до виділення пам'яті.
-   - `qselect(...)` — 3-байтовий квантований профіль маршруту (`[u8; 3]`, у 8 разів компактніший для LoRa/FM/QR) і 100% детермінована цілочисельна енергія без переповнень і `float`.
-3. **Вбудований зв'язок між пристроями (`src/fabric.rs`) + Подвійна 3D-криптографія (`src/crypto3d.rs`):**
-   - `peer_emit()` / `peer_recv()` поверх реальних UDP-сокетів із обмеженим **анти-дублікат кешем** у межах часового слота + режим фонового демона `tria daemon`.
-   - 3D-конверт `TR3D` (`Dim X: space+sender`, `Dim Y: node`, `Dim Z: ms-slot`) + Encrypt-then-MAC (`HMAC-SHA256` по 88B AAD) + `write_volatile` zeroize ключів.
+---
 
-## Приклади програм (`.tria`)
-- [`examples/nonlinear_hello.tria`](examples/nonlinear_hello.tria) — нелінійне виконання.
-- [`examples/resilient_route.tria`](examples/resilient_route.tria) — крипто-підписаний вибір маршруту без `if/else`.
-- [`examples/quant_telemetry.tria`](examples/quant_telemetry.tria) — квантування телеметрії `quant4()` + квантовані потенціали `qselect()`.
-- [`examples/peer_mesh_alert.tria`](examples/peer_mesh_alert.tria) — живий UDP-обмін у 3D-криптоконверті `TR3D`.
+## Швидкий старт (Rust 1.88+)
 
-## Запуск
+```bash
+cargo build --release
+./target/release/tria run examples/07_dimensions_and_quant.tria
+./target/release/tria repl
+```
+
+---
+
+## Головні можливості мови (v0.6)
+
+| Концепція | Синтаксис / API | Що дає |
+|---|---|---|
+| **Базова мова** | `let`, `fn`, `if/else`, `while`, `for i in range(a, b)` | Звична виразність + Unicode-ідентифікатори (`температура`, `місто`) |
+| **Багатовимірні змінні (`@dim`)** | `x@time`, `x@ver`, `x@prev`, `x@history`, `x@dims`, `x@trust = 95` | Кожна змінна автоматично зберігає час (мс), версію, попереднє значення, історію (до 64 записів) і довільні користувацькі виміри |
+| **Першокласне квантування (`TQ8`/`TQ4`)** | `quant8`, `quant4`, `dequant`, `len(q)`, `q[i]`, `qdot`, `qsum`, `qmean`, `qmin`, `qmax`, `a + b`, `q * k` | Стиснення векторів у 4× / 8× і прямі обчислення по стиснених блоках через цілочисельну редукцію без розпакування |
+| **Суперпозиція (`maybe`)** | `?{ 18: 20, 20: 50, 24: 30 }`, `expect`, `entropy`, `chance`, `likely`, `collapse` | Арифметика та порівняння автоматично піднімаються на всі можливі стани; `if`/`while` вимагають явного рішення |
+| **Реактивність** | `flow y = x * 2`, `on y { ... }` | Лінивий граф залежностей із перевіркою циклів та спостерігачі |
+| **Синхронізація (опційно)** | `channel`, `sync ... via ...`, `listen`, `@from`, `@via` | CRDT-злиття стану через `udp`, `sound`, `light` (потрібен `TRIA_KEY`) |
+
+---
+
+## Приклад (`examples/07_dimensions_and_quant.tria`)
+
+```tria
+let temp = 18.5
+temp@unit = "°C"
+temp@geo = "Київ"
+temp@trust = 98
+
+temp = 19.2
+temp = 20.0
+
+print(temp, temp@prev, temp@ver, temp@unit, temp@trust)
+print(temp@history)
+
+let forecast = ?{ 18: 20, 20: 50, 24: 30 }
+print("E[T] =", expect(forecast), "H =", entropy(forecast))
+
+let a = quant8(linspace(0, 10, 1000))
+let b = quant8(linspace(1, 2, 1000))
+print("size:", size(a), "qdot:", qdot(a, b), "mean(2a+b):", qmean(a * 2 + b))
+```
+
+---
+
+## Реальні бенчмарки (v0.5 → v0.6, `--release`, Linux, медіана 5 запусків)
+
+| Тест | TRIA v0.5 | TRIA v0.6 | Прискорення |
+|---|---:|---:|---:|
+| `fib(24)` (150 049 викликів функцій) | 94.64 мс | **57.41 мс** | **1.65×** (−39.3%) |
+| `for i in range(0, 100000)` (сума глобальної змінної + історія) | 51.01 мс | **35.46 мс** | **1.44×** (−30.5%) |
+| `qdot(a, b)` (10 000 ел. × 1 000 ітерацій = 10M операцій) | *не було* | **12.22 мс** | ~818M квантованих ops/s |
+
+За рахунок чого прискорено:
+- Плоскі локальні фрейми `Vec<(String, Value)>` замість `HashMap` на кожен виклик і блок.
+- Zero-allocation fast-path для `for i in range(a, b)` (без створення `Vec<Value>` на 100 000 елементів) і повторне використання scope у `while`/`for`.
+- `Rc<(Vec<String>, Block)>` для визначень функцій та short-circuit у `fire()` без обробників `on`.
+- Точна цілочисельна редукція у `qdot` та `qsum` і `O(1)` масштабування `q * k` (для `k >= 0`).
+
+---
+
+## Тести та якість
+
 ```bash
 cargo clippy --all-targets -- -D warnings
 cargo test
-TRIA_TRUST_KEY=demo-trust-key cargo run --bin tria -- run examples/quant_telemetry.tria
-TRIA_TRUST_KEY=demo-trust-key cargo run --bin tria -- run examples/resilient_route.tria
-cargo run --bin tria -- peer-demo examples/peer_mesh_alert.tria
 ```
 
-Чесні бенчмарки на Linux (RAM-кеш) та Windows (NTFS + Defender) — у [`BENCHMARKS.md`](BENCHMARKS.md).
+- **0 зовнішніх залежностей** у `Cargo.toml`.
+- **0 попереджень** `cargo clippy --all-targets -- -D warnings`.
+- **13/13** інтеграційних тестів (`tests/lang.rs`).

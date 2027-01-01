@@ -1,0 +1,5 @@
+device "Ноутбук Б"
+channel net = udp("127.0.0.1:9102", "127.0.0.1:9101")
+sync alert = "" via net
+on alert { print("Отримано:", alert, "| канал", alert@via, "| від", alert@from) }
+listen(5)
