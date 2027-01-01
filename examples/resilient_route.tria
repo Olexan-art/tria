@@ -1,10 +1,11 @@
-// TRIA v0.2 — Вибір маршруту без жодного if/else (Інваріанти + Потенціали).
+// TRIA v0.3 — Вибір маршруту без жодного if/else з реальною перевіркою криптографічного підпису `sig`.
+// Запуск: TRIA_TRUST_KEY=demo-trust-key cargo run --bin tria -- run examples/resilient_route.tria
 space "ukraine.routing" {
   node Out       : print()
   node Pick      : select(w_latency=10, w_battery=6)
-  node Rogue     : route("Фейковий вузол 1мс", signed=false, latency=1, battery=1)
-  node Neighbor  : route("Сусідський Wi-Fi Шлюз", signed=true, latency=45, battery=20)
-  node LocalCopy : route("Локальний Кеш (45 хв)", signed=true, latency=80, battery=5)
+  node Rogue     : route("Фейковий вузол 1мс", sig="deadbeef000000000000000000000000", latency=1, battery=1)
+  node Neighbor  : route("Сусідський Wi-Fi Шлюз", sig="748431bb6ec94f78fb62ab2fdca34e2b", latency=45, battery=20)
+  node LocalCopy : route("Локальний Кеш (45 хв)", sig="357e61fd588dcda7dffa5534aca19018", latency=80, battery=5)
 
   Rogue -> Pick
   Neighbor -> Pick

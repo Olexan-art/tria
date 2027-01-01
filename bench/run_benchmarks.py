@@ -54,9 +54,12 @@ class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
-def run_cmd_timed(cmd):
+def run_cmd_timed(cmd, extra_env=None):
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env)
     dt_ms = (time.perf_counter() - t0) * 1000.0
     return dt_ms, proc.stdout.strip()
 
@@ -74,9 +77,10 @@ def bench_fetch():
     cache_node = os.path.join(TMP, "cache_node.txt")
     cache_py = os.path.join(TMP, "cache_py.txt")
 
-    tria_ms, tria_out = run_cmd_timed([
-        TRIA_BIN, "run", os.path.join(ROOT, "examples/resilient_fetch.tria"), eps, cache_tria, "200"
-    ])
+    tria_ms, tria_out = run_cmd_timed(
+        [TRIA_BIN, "run", os.path.join(ROOT, "examples/resilient_fetch.tria"), eps, cache_tria, "200"],
+        extra_env={"TRIA_HMAC_KEY": BENCH_HMAC_KEY.decode("utf-8")},
+    )
     node_ms, node_out = run_cmd_timed([
         "node", os.path.join(ROOT, "bench/baseline_node.mjs"), "fetch", eps, cache_node, "200"
     ])

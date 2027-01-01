@@ -200,7 +200,7 @@ fn parse_node_op(expr: &str, line_no: usize) -> Result<NodeOp, String> {
         }
         "route" => {
             let mut label = String::new();
-            let mut signed = false;
+            let mut sig: Option<String> = None;
             let mut latency_ms = 100u64;
             let mut battery_cost = 10u64;
             for (i, item) in split_args(args).into_iter().enumerate() {
@@ -209,7 +209,18 @@ fn parse_node_op(expr: &str, line_no: usize) -> Result<NodeOp, String> {
                 } else if let Some((k, v)) = item.split_once('=') {
                     match k.trim() {
                         "label" => label = v.trim().trim_matches('"').to_string(),
-                        "signed" => signed = v.trim() == "true",
+                        "sig" => {
+                            let s = v.trim().trim_matches('"').to_string();
+                            if !s.is_empty() {
+                                sig = Some(s);
+                            }
+                        }
+                        "signed" => {
+                            return Err(format!(
+                                "Рядок {}: булеве `signed=...` заборонено у TRIA v0.3 — використовуйте криптографічний `sig=\"...\"`",
+                                line_no
+                            ));
+                        }
                         "latency" => latency_ms = v.trim().parse().unwrap_or(100),
                         "battery" => battery_cost = v.trim().parse().unwrap_or(10),
                         _ => {}
@@ -218,7 +229,7 @@ fn parse_node_op(expr: &str, line_no: usize) -> Result<NodeOp, String> {
             }
             Ok(NodeOp::Route {
                 label,
-                signed,
+                sig,
                 latency_ms,
                 battery_cost,
             })

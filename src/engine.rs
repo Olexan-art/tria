@@ -4,15 +4,32 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::crypto3d::hmac_sha256;
 use crate::fabric::{now_ms, PeerFabric};
 use crate::ir::{NodeOp, TriaGraph, Value};
 use crate::sha256::sha256;
+
+/// Генерує криптографічний тег `sig` для маршруту (HMAC-SHA256; у продакшні замінюється на Ed25519).
+pub fn sign_route_label(trust_key: &[u8], space: &str, label: &str) -> String {
+    let msg = format!("{}:{}", space, label);
+    let mac = hmac_sha256(trust_key, msg.as_bytes());
+    mac[..16].iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Криптографічна перевірка підпису маршруту (fail-closed).
+pub fn verify_route_sig(trust_key: &[u8], space: &str, label: &str, sig: Option<&str>) -> bool {
+    let Some(s) = sig else {
+        return false;
+    };
+    let expected = sign_route_label(trust_key, space, label);
+    s.trim().eq_ignore_ascii_case(&expected)
+}
 
 #[derive(Clone, Debug)]
 struct Signal {
     value: Value,
     written_ms: u64,
-    route_meta: Option<(bool, u64, u64)>, // (signed, latency_ms, battery_cost)
+    route_meta: Option<(bool, u64, u64)>, // (cryptographically_verified, latency_ms, battery_cost)
 }
 
 #[derive(Debug)]
@@ -29,7 +46,9 @@ pub fn execute_graph(
     graph: &TriaGraph,
     mut fabric: Option<&mut PeerFabric>,
 ) -> Result<RunReport, String> {
-    // 1. Будуємо карту вхідних та вихідних ребер
+    // Ключ довіри береться з середовища TRIA_TRUST_KEY (або з PeerFabric); якщо відсутній — жоден route не пройде перевірку
+    let trust_key_env = std::env::var("TRIA_TRUST_KEY").ok();
+
     let mut incoming_expected: BTreeMap<String, usize> = BTreeMap::new();
     let mut outgoing: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for name in graph.nodes.keys() {
@@ -41,7 +60,6 @@ pub fn execute_graph(
         outgoing.get_mut(&e.from).unwrap().push(e.to.clone());
     }
 
-    // 2. Буфери вхідних сигналів та черга готових вузлів (нелінійний запуск!)
     let mut inbox: BTreeMap<String, Vec<Signal>> = BTreeMap::new();
     let mut ready: VecDeque<String> = VecDeque::new();
     for (name, &deg) in &incoming_expected {
@@ -75,14 +93,22 @@ pub fn execute_graph(
             }),
             NodeOp::Route {
                 label,
-                signed,
+                sig,
                 latency_ms,
                 battery_cost,
-            } => Some(Signal {
-                value: Value::Str(label.clone()),
-                written_ms: current_ms,
-                route_meta: Some((*signed, *latency_ms, *battery_cost)),
-            }),
+            } => {
+                // Справжня криптографічна перевірка підпису маршруту (fail-closed!)
+                let verified = match (&trust_key_env, fabric.as_deref()) {
+                    (Some(k), _) => verify_route_sig(k.as_bytes(), &graph.space_name, label, sig.as_deref()),
+                    (None, Some(fab)) => verify_route_sig(&fab.crypto.master_secret, &graph.space_name, label, sig.as_deref()),
+                    (None, None) => false,
+                };
+                Some(Signal {
+                    value: Value::Str(label.clone()),
+                    written_ms: current_ms,
+                    route_meta: Some((verified, *latency_ms, *battery_cost)),
+                })
+            }
             NodeOp::Add => {
                 let mut sum = 0i64;
                 for s in &inputs {

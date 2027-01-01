@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process;
 
 use tria::crypto3d::Crypto3DContext;
-use tria::engine::execute_graph;
+use tria::engine::{execute_graph, sign_route_label};
 use tria::fabric::PeerFabric;
 use tria::lang::{parse_tria, Mode};
 use tria::parser::parse_graph;
@@ -101,10 +101,27 @@ fn main() {
         eprintln!("  tria check     <file.tria>");
         eprintln!("  tria run       <file.tria> [args...]");
         eprintln!("  tria peer-demo <file.tria>");
+        eprintln!("  tria daemon    <file.tria> <bind_ip:port> [peer_ip:port]");
+        eprintln!("  tria sign      <space> <label>   (ключ із TRIA_TRUST_KEY)");
         process::exit(1);
     }
 
     let cmd = args[1].as_str();
+
+    if cmd == "sign" {
+        if args.len() < 4 {
+            eprintln!("Використання: TRIA_TRUST_KEY=... tria sign <space> <label>");
+            process::exit(1);
+        }
+        let key = env::var("TRIA_TRUST_KEY").unwrap_or_else(|_| {
+            eprintln!("Помилка: задайте змінну середовища TRIA_TRUST_KEY");
+            process::exit(1);
+        });
+        let sig = sign_route_label(key.as_bytes(), &args[2], &args[3]);
+        println!("sig=\"{}\"", sig);
+        return;
+    }
+
     let file = &args[2];
     let src = fs::read_to_string(file).unwrap_or_else(|e| {
         eprintln!("Помилка читання '{}': {}", file, e);
@@ -124,7 +141,7 @@ fn main() {
     match cmd {
         "check" => {
             println!(
-                "✅ TRIA v0.2.1 OK (DAG verified) | space=\"{}\" | nodes={} | edges={} | 3D-slot={}ms",
+                "✅ TRIA v0.3 OK (DAG verified) | space=\"{}\" | nodes={} | edges={} | 3D-slot={}ms",
                 graph.space_name,
                 graph.nodes.len(),
                 graph.edges.len(),
@@ -151,6 +168,46 @@ fn main() {
                     report.unexecuted_nodes
                 );
                 process::exit(2);
+            }
+        }
+        "daemon" => {
+            let bind_addr = args.get(3).map(|s| s.as_str()).unwrap_or("0.0.0.0:19400");
+            let peers: Vec<std::net::SocketAddr> = args
+                .get(4)
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|p| p.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let secret = env::var("TRIA_TRUST_KEY").unwrap_or_else(|_| {
+                eprintln!("Помилка: задайте змінну середовища TRIA_TRUST_KEY для запуску демона");
+                process::exit(1);
+            });
+            let ctx = Crypto3DContext::new(
+                &secret,
+                &graph.space_name,
+                bind_addr,
+                graph.crypto.slot_ms,
+                graph.crypto.max_drift_slots,
+            );
+            let mut fab = PeerFabric::bind(bind_addr, peers, ctx).unwrap_or_else(|e| {
+                eprintln!("Помилка старту UDP-демона: {}", e);
+                process::exit(1);
+            });
+            println!(
+                "▶ TRIA DAEMON v0.3 активний на {} | space=\"{}\" | сусіди={:?}",
+                fab.local_addr, graph.space_name, fab.peers
+            );
+            loop {
+                match execute_graph(&graph, Some(&mut fab)) {
+                    Ok(rep) => {
+                        for line in &rep.prints {
+                            println!("  [RECV] {}", line);
+                        }
+                    }
+                    Err(e) => eprintln!("  [REJECT] {}", e),
+                }
             }
         }
         "peer-demo" => {

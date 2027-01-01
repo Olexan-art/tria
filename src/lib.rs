@@ -28,12 +28,37 @@ mod tests {
     }
 
     #[test]
-    fn test_field_select_rejects_unsigned_without_if() {
-        let src = std::fs::read_to_string("examples/resilient_route.tria").unwrap();
+    fn test_field_select_verifies_real_crypto_sig_and_rejects_bool_signed() {
+        use super::engine::sign_route_label;
+
+        // Булеве signed=true тепер заборонено на рівні парсера
+        let legacy = r#"space "x" { node R : route("A", signed=true, latency=1, battery=1) }"#;
+        assert!(parse_graph(legacy).is_err());
+
+        let key = "test-trust-key-v3";
+        std::env::set_var("TRIA_TRUST_KEY", key);
+        let sig_neighbor = sign_route_label(key.as_bytes(), "ukraine.routing", "Сусідський Wi-Fi Шлюз");
+        let sig_cache = sign_route_label(key.as_bytes(), "ukraine.routing", "Локальний Кеш (45 хв)");
+
+        let src = format!(
+            r#"
+space "ukraine.routing" {{
+  node Out       : print()
+  node Pick      : select(w_latency=10, w_battery=6)
+  node Rogue     : route("Фейковий вузол 1мс", sig="deadbeef000000000000000000000000", latency=1, battery=1)
+  node Neighbor  : route("Сусідський Wi-Fi Шлюз", sig="{}", latency=45, battery=20)
+  node LocalCopy : route("Локальний Кеш (45 хв)", sig="{}", latency=80, battery=5)
+  Rogue -> Pick
+  Neighbor -> Pick
+  LocalCopy -> Pick
+  Pick -> Out
+}}
+"#,
+            sig_neighbor, sig_cache
+        );
         let g = parse_graph(&src).unwrap();
         let rep = execute_graph(&g, None).unwrap();
         assert_eq!(rep.prints.len(), 1);
-        // Непідписаний Rogue (1ms) відхилений, обрано Сусідський Wi-Fi Шлюз (energy=570 < 830)
         assert!(rep.prints[0].contains("Сусідський Wi-Fi Шлюз"));
         assert!(!rep.prints[0].contains("Фейковий"));
     }

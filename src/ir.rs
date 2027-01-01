@@ -46,10 +46,10 @@ pub enum NodeOp {
     Gate { require_non_empty: bool, max_age_ms: u64 },
     /// Польовий вибір без `if/else`: обирає вхід із мінімальною енергією (weight * cost).
     SelectMin { weight_latency: u64, weight_battery: u64 },
-    /// Кандидат-маршрут із фізичними метриками (для нелінійного вибору через `SelectMin`).
+    /// Кандидат-маршрут із фізичними метриками та криптографічним підписом `sig` (перевіряється рушієм!).
     Route {
         label: String,
-        signed: bool,
+        sig: Option<String>,
         latency_ms: u64,
         battery_cost: u64,
     },
