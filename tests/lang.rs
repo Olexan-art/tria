@@ -1,7 +1,14 @@
-use tria::{channel::*, interp::Interp, parser::parse, value::Value, wire::*};
+use tria_core::{interp::Interp, parser::parse, value::Value};
+use tria_sync::{channel::*, wire::*, Sync};
+
+fn interp(key: Option<Vec<u8>>) -> Interp {
+    let mut i = Interp::new();
+    i.plugin = Some(Box::new(Sync::new(key)));
+    i
+}
 
 fn run(s: &str) -> Result<Vec<String>, String> {
-    let mut i = Interp::new(Some(b"k".to_vec()));
+    let mut i = interp(Some(b"k".to_vec()));
     i.capture = Some(vec![]);
     i.run(&parse(s)?)?;
     Ok(i.capture.unwrap())
@@ -108,7 +115,7 @@ fn all_channels_relay_quant_and_junk() {
 }
 #[test]
 fn key_required() {
-    let mut i = Interp::new(None);
+    let mut i = interp(None);
     assert!(i.run(&parse("channel c = light(\"a\", \"b\")\nsync x = 1 via c").unwrap()).is_err());
 }
 
@@ -207,3 +214,151 @@ fn fast_range_loop_edge_cases() {
     assert_eq!(out("let s = 7\nfor i in range(5, 2) { s = 99 }\nprint(s)"), "7");
 }
 
+fn big(s: &str) -> Result<Vec<String>, String> {
+    let s = s.to_string();
+    std::thread::Builder::new().stack_size(512 << 20).spawn(move || run(&s)).unwrap().join().unwrap()
+}
+#[test]
+fn space_rules_ranges_shift_neighbours() {
+    assert_eq!(out("space s[x, y] {\nb = a * 2\na = x * 10 + y\nc = a[x: x-1]\nn = sum(near(a))\nm = len(around(a))\n}\nprint(s.b[1,2], s.a[0..1, 0..2], s.c[1,2], s.n[1,2], s.m[0,0])"),
+        "24 [0, 1, 2, 10, 11, 12] 2 48 8");
+    assert_eq!(out("space s[k] {\nv = if k == \"a\" { 1 } else { 2 }\n}\nprint(s.v[\"a\"], s.v[\"b\"])\nlet l = [5,6]\nprint(l[1])"), "1 2|6");
+}
+#[test]
+fn space_recomputes_only_dependents() {
+    assert_eq!(out("let k = 1\nspace s[x] {\na = 0\nb = a + k\n}\nlet r = s.b[0..9]\nlet c = computed()\ns.a[3] = 5\nprint(s.b[0..3], computed() - c)\nk = 2\nprint(s.b[3])\nflow f = s.b[1]\non f { print(\"on\", f) }\ns.a[1] = 9"),
+        "[1, 1, 1, 6] 1|7|on 11");
+}
+#[test]
+fn space_parallel_equals_sequential() {
+    let sp = "space s[x, y, t] {\nv = if t == 0 { x * 7 % 5 + y } else { (sum(near(v[t: t-1], x, y)) + v[t: t-1]) % 1000 }\n}\n";
+    let par = big(&format!("{sp}print(sum(s.v[0..79, 0..79, 6]))")).unwrap();
+    let seq = big(&format!("{sp}let a = 0\nfor x in range(0,80) {{\nfor y in range(0,80) {{\na = a + s.v[x, y, 6]\n}}\n}}\nprint(a)")).unwrap();
+    assert_eq!(par, seq);
+}
+#[test]
+fn space_100_dims() {
+    assert_eq!(out("space g[d * 100] {\ns = 0\nn = max(near(s))\nz = len(near(s))\n}\ng.s[d7: 1, d42: 3] = 9\nprint(g.n[d7: 1, d42: 2], g.n[d7: 1, d42: 1], g.z[point(100, 0)])"), "9 0 200");
+}
+#[test]
+fn space_errors() {
+    for s in ["space s[x] {\na = a\n}\nprint(s.a[0])", "space s[x] {\na = a[x: x-1]\n}\nprint(s.a[0])", "space s[x] {\na = 1\n}\nprint(s.a[0,1])",
+        "space s[x] {\na = print(1)\n}\ns.a[0]", "space s[x, x] {\n}", "space s[x] {\na = 1 / 0\n}\nprint(s.a[0..999])", "space s[] {\n}",
+        "space s[d * 50] {\na = 0\nb = around(a)\n}\ns.b[d1: 0]", "let g = 0\nfn f() { g = 1 }\nspace s[x] {\na = f()\n}\ns.a[0]", "space s[x] {\na = 1\n}\ns.zz[0]",
+        "space s[x] {\na = 1\n}\ns.a[1.5]", "space s[x] {\na = x\n}\nprint(s.a[0..99999999])", "space s[x] { a = if x { 1 } }"] {
+        let e = big(s).expect_err(s);
+        assert!(e.starts_with("Рядок "), "{e}");
+    }
+    assert_eq!(big("space s[t] {\na = if t == 0 { 0 } else { a[t: t-1] + 1 }\n}\nprint(s.a[9000])").unwrap(), ["9000"]);
+}
+#[test]
+fn space_batch_matches_pointwise() {
+    let sp = "let k = 3\nfn f(a) { return a * 2 }\nspace s[x, y] {\nz = 0\na = if x > 5 and y / x > 0.5 or x == 2 { f(x) + k } else if x == 0 { -1 } else { 100 / x }\nr = sum(z[x: x-2..x+2]) + len(here)\nc = if x <= 0 { y } else { c[x: x-1] + 1 }\nq = [a, r, c, max(around(z)), not (x == y)]\n}\ns.z[3, 3] = 7\n";
+    let a = big(&format!("{sp}for v in s.q[0..11, 0..11] {{ print(v) }}")).unwrap();
+    let b = big(&format!("{sp}for x in range(0,12) {{\nfor y in range(0,12) {{ print(s.q[x, y]) }}\n}}")).unwrap();
+    assert_eq!(a.len(), 144);
+    assert_eq!(a, b);
+}
+#[test]
+fn space_sees_dims_and_quant_and_recomputes() {
+    // Правило читає вимір змінної та quant; зміна виміру має скинути пораховане, зокрема з іншого потоку
+    assert_eq!(
+        big("let lim = 1\nlim@trust = 5\nlet q = quant8([0, 255])\nspace s[x] {\na = if x > lim@trust { 1 } else { 0 }\nb = q[1] + x\n}\nprint(sum(s.a[0..9999]), s.b[2])\nlim@trust = 9\nprint(sum(s.a[0..9999]))\nlim = 2\nprint(lim@ver)").unwrap(),
+        ["9994 257", "9990", "2"]
+    );
+    assert!(run("let g = 1\nfn f() {\ng@t = 2\nreturn 1\n}\nspace s[x] {\na = f()\n}\nprint(s.a[0])").is_err());
+}
+
+/// Той самий текст на швидкому й на звичайному рушії.
+fn both(s: &str) -> Vec<String> {
+    let go = |slow: bool, s: String| {
+        let run = move || {
+            let mut i = interp(None);
+            i.slow = slow;
+            i.capture = Some(vec![]);
+            i.run(&parse(&s)?)?;
+            Ok::<_, String>(i.capture.unwrap())
+        };
+        std::thread::Builder::new().stack_size(512 << 20).spawn(run).unwrap().join().unwrap()
+    };
+    let (a, b) = (go(false, s.into()), go(true, s.into()));
+    assert!(a == b, "рушії розійшлися:\n{s}\n{:?}\n{:?}", a.map(|a| a.join("|").chars().take(300).collect::<String>()), b.map(|a| a.join("|").chars().take(300).collect::<String>()));
+    a.unwrap_or_default()
+}
+
+#[test]
+fn fast_equals_slow() {
+    let rules = [
+        "(x * 31 + y * 17) % 100", "if x % 3 == 0 { \"a\" } else if y > x { \"b\" } else { \"c\" }", "x / 2 + y * 0.5 - 1.25", "x / y",
+        "if y != 0 { x / y } else { 0 }", "if y != 0 { x % y } else { -1 }", "sum(near(z)) + z", "avg(around(z, x, y))", "max(near(w, x)) - min(near(w))",
+        "if t == 0 { x % 5 } else { sum(around(r[t: t - 1], x, y)) % 7 }", "if t == 0 { z } else { avg(near(r[t: t - 1], x, y)) }",
+        "if x == 0 { y } else { r[x: x - 1] + 1 }", "z[x: 3]", "z[x: x + k, y: y - 2]", "z[x: y]", "f(x, y) + k", "g(x)", "k@trust + x",
+        "burst { x > 5: \"a\", y > 5: \"b\", true: \"c\" }", "burst { x > 5: x, z > 2: y }", "any(near(b)) and not b or x == y", "count(near(b))", "count(around(z, x))",
+        "if b { z } else { w }", "if b { 1 } else { \"t\" }", "z + \"!\"", "if z > 2 { \"hi\" } else { \"lo\" } + \"?\"", "z == w", "z == \"q\"", "-z", "-w", "not z", "here", "max(z[x: 0..x])",
+        "9223372036854775800 + x", "z * 4611686018427387904", "nil", "sum(near(n))", "[x, y]", "u + x", "?{1: 1, x: 1}", "min(w, 3)", "if x { 1 } else { 2 }", "x and true",
+        "r[x: x - 1]", "x % 7 - y % 5 * 2", "if t == 0 or x < 0 { 0 } else { r[t: t - 1] + 1 }", "sum(near(z[x: 5], y))", "l[1] + x", "text(x)", "other.v[x, y]", "-7 % 3 + (x - 50) % 7",
+    ];
+    for (i, rule) in rules.iter().enumerate() {
+        let out = both(&format!(
+            "let k = 3\nk@trust = 7\nlet l = [1, 2]\nlet u = 2.5\nfn f(a, b) {{ return if a > b {{ a * 2 }} else {{ b }} }}\nfn g(a) {{\nlet q = a\nreturn q + 1\n}}\n\
+             space other[x, y] {{\nv = x\n}}\nspace s[x, y, t] {{\nr = {rule}\nz = (x * 7 + y * 3) % 11\nw = z / 4\nb = z > 5\nn = nil\n}}\n\
+             s.z[3, 4, 0] = 50\ns.z[3, 5, 0] = -2\ns.w[2, 2, 0..3] = 1.5\ns.b[9, 9, 2] = true\n\
+             print(s.r[0..69, 0..69, 2])\nprint(type(s.r[1..70, 2..70, 1][7]))\ns.r[5, 5, 2] = 1\nprint(s.r[0..69, 0..69, 2])"));
+        let _ = (i, out);
+        for agg in ["sum", "avg", "min", "max", "count", "any", "all"] {
+            both(&format!("space s[x, y, t] {{\nr = {rule}\nz = (x * 7 + y * 3) % 11\nw = z / 4\nb = z > 5\nn = nil\n}}\nlet k = 3\nprint({agg}(s.r[1..50, -5..40, 0..1]))"));
+        }
+    }
+    // Помилка має той самий текст незалежно від рушія
+    let bad = "space s[x] {\na = 100 / (x - 77)\n}\nprint(sum(s.a[0..9999]))";
+    assert!(big(bad).unwrap_err().contains("s.a[77]"));
+}
+/// Швидкий рушій справді вмикається, а не тихо віддає роботу повільному.
+#[test]
+fn fast_engine_is_used() {
+    for rule in ["if (x * 31 + y) % 100 > 60 { 1 } else { 0 }", "if z > 5 { \"a\" } else { \"b\" }", "avg(near(z))", "if t == 0 { z } else { sum(around(r[t: t - 1], x, y)) % 7 }",
+        "burst { z > 5: \"a\", x > 5: \"b\" }", "x / 3 + f(y)", "z[x: x - 2] + z[y: 0]"] {
+        let mut i = Interp::new();
+        i.capture = Some(vec![]);
+        i.run(&parse(&format!("fn f(a) {{ return a * 2 }}\nspace s[x, y, t] {{\nr = {rule}\nz = (x * 7 + y) % 11\n}}\ns.z[3, 3, 0] = 9\nprint(len(s.r[0..99, 0..99, 3]), count(s.r[0..99, 0..99, 3], 1))")).unwrap()).unwrap();
+        assert_eq!(i.fast_runs, 2, "{rule}");
+    }
+}
+#[test]
+fn fast_region_shapes() {
+    for r in ["0..4999, 0", "0, 0..4999", "0..1, 0..2999", "-50..50, -50..50", "3..2, 0..9999", "y: 0..4999", "y: 0..99, x: 0..99"] {
+        both(&format!("space s[x, y] {{\na = x * 10000 + y\nb = max(near(a))\n}}\nprint(s.a[{r}], s.b[{r}], count(s.a[{r}], 3))"));
+    }
+    both("space s[k, x] {\na = if k == \"q\" { x } else { -x }\n}\nprint(sum(s.a[\"q\", 0..9999]), sum(s.a[\"z\", 0..9999]))");
+    both("space g[d * 100] {\ns = 0\nn = max(near(s))\n}\ng.s[d7: 1, d42: 3] = 9\nprint(g.n[d7: 0..99, d42: 0..99])");
+}
+#[test]
+fn if_explodes_into_all_branches() {
+    // Обидві гілки живі, x у кожній має саме той стан, що туди привів
+    assert_eq!(out("let x = ?{1: 1, 10: 3}\nprint(if x > 5 { x * 2 } else { x - 1 })"), "?{0: 25.0%, 20: 75.0%}");
+    assert_eq!(out("print(if ?{true: 1, false: 3} { \"a\" } else { \"b\" })"), "?{a: 25.0%, b: 75.0%}");
+    assert_eq!(out("let x = ?{1: 1, 2: 1}\nlet y = ?{1: 1, 2: 1}\nprint(if x == y { x + y } else if x > y { \"x\" } else { \"y\" })"), "?{2: 25.0%, y: 25.0%, x: 25.0%, 4: 25.0%}");
+    assert_eq!(out("print(burst { 5 > 1: \"a\", 5 > 9: \"b\", true: \"c\" })"), "[a, c]");
+    assert_eq!(out("let m = ?{0: 1, 10: 1}\nspace s[x] {\na = if m + x > 10 { 1 } else { 0 }\n}\nprint(s.a[0], s.a[5])"), "?{0: 100.0%} ?{0: 50.0%, 1: 50.0%}");
+    assert!(run("if ?{true: 1, false: 1} { print(1) }").is_err());
+}
+#[test]
+fn program_has_no_top_to_bottom_order() {
+    assert_eq!(out("print(c)\nlet c = a + b\nlet b = a * 2\nlet a = 5"), "15");
+    assert_eq!(out("print(s.v[2], f())\nfn f() { return late }\nlet late = 7\nspace s[x] {\nv = x * m\n}\nlet m = 10"), "20 7");
+    assert_eq!(out("print(sum(s.v[0..9999]))\nspace s[x] {\nv = m\n}\nlet m = 2"), "20000");
+    assert_eq!(out("let n = 0\nlet r = bump()\nfn bump() {\nn = n + 1\nreturn n\n}\nprint(n, r)"), "1 1");
+    assert_eq!(out("x = x + 1\nprint(x)\nlet x = 1"), "2");
+    let e = run("let a = b\nlet b = a\nprint(a)").unwrap_err();
+    assert!(e.contains("залежить сам від себе"), "{e}");
+}
+#[test]
+fn language_works_without_sync_plugin() {
+    let go = |s: &str| {
+        let mut i = Interp::new();
+        i.capture = Some(vec![]);
+        i.run(&parse(s).unwrap()).map(|_| i.capture.unwrap())
+    };
+    assert_eq!(go("print(1)").unwrap(), ["1"]);
+    assert!(go("channel c = udp(\"127.0.0.1:0\")").unwrap_err().contains("плагіна sync"));
+}

@@ -1,4 +1,4 @@
-# TRIA Language Specification (v0.6)
+# TRIA Language Specification (v0.8)
 
 > **Audience:** Human developers and AI coding agents.
 > Read this specification to write valid, idiomatic, bug-free `.tria` programs on the first try.
@@ -9,11 +9,12 @@
 
 **TRIA** is a standalone, dynamically typed, multi-dimensional programming language with a zero-dependency Rust runtime (`tria`).
 
-Its four core pillars are:
+Its five core pillars are:
 1. **Standard Expressive Core:** Variables (`let`), functions (`fn`), loops (`for`, `while`), conditionals (`if`/`else if`/`else`), lists, Unicode identifiers (`температура`, `місто`), REPL, and `.tria` scripts.
 2. **Multi-Dimensional Variables (`@dim`):** Every top-level variable carries built-in temporal/history dimensions (`@time`, `@ver`, `@prev`, `@history`, `@dims`) plus arbitrary user-defined dimensions (`x@trust = 95`, `x@geo = "Київ"`).
 3. **First-Class Quantization (`TQ8` / `TQ4`):** Numeric vectors can be compressed into 8-bit (`quant8`) or 4-bit (`quant4`) blocks and operated on directly (`q[i]`, `len(q)`, `qdot`, `qsum`, `qmean`, `qmin`, `qmax`, `q1 + q2`, `q * k`) without unpacking to a list.
 4. **Probabilistic Superposition (`?{...}`):** Uncertain values hold weighted states simultaneously; arithmetic and comparison operators lift automatically across all states (`d + d`), with `expect()`, `entropy()`, `chance()`, `likely()`, and `collapse()`.
+5. **Spaces (`space`):** One rule describes every point of an N-dimensional space; a region of points is computed in one pass (section 12).
 
 TRIA also includes reactive dataflow (`flow`, `on`) and optional multi-channel state synchronization (`channel`, `sync`, `listen`).
 
@@ -31,17 +32,17 @@ tria repl                # Start interactive REPL
 ## 3. Lexical Rules & Grammar (EBNF)
 
 ### 3.1 Lexical Rules
-- **Comments:** `#` to end of line.
+- **Comments:** `#` or `//` to end of line.
 - **Line-Oriented Statements:** **Exactly ONE statement per line.** Semicolons are NOT used. Writing `let a = 1 let b = 2` on one line is a syntax error.
 - **Identifiers:** Start with an alphabetic Unicode character or `_`, followed by alphanumeric Unicode characters or `_`. Cyrillic and other Unicode scripts are fully supported.
 - **Reserved Keywords:**
-  `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`
+  `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`, `space`, `burst`
 - **Literals:**
   - `int`: 64-bit signed integer (`0`, `42`, `-7`). Overflow raises a runtime error.
   - `float`: 64-bit IEEE-754 float (`3.14`, `0.5`).
   - `bool`: `true`, `false`.
   - `nil`: `nil`.
-  - `str`: double-quoted UTF-8 string (`"hello\n"`, escapes: `\n`, `\r`, `\t`, `\"`, `\\`).
+  - `str`: double-quoted UTF-8 string (`"hello\n"`, escapes: `\n`, `\t`, `\"`, `\\`).
 
 ### 3.2 Formal Grammar (EBNF)
 
@@ -63,7 +64,13 @@ stmt        = "let" IDENT "=" expr
             | "break"
             | IDENT "=" expr
             | IDENT "@" IDENT "=" expr
+            | "space" IDENT "[" axis { "," axis } "]" "{" { IDENT "=" expr } "}"
+            | IDENT "." IDENT indexes "=" expr
             | expr ;
+
+axis        = IDENT [ "*" INT ] ;
+indexes     = "[" index { "," index } "]" ;
+index       = [ IDENT ":" ] expr [ ".." expr ] ;
 
 expr_list   = expr { "," expr } ;
 param_list  = IDENT { "," IDENT } ;
@@ -80,6 +87,11 @@ postfix     = primary { "(" [ expr_list ] ")" | "[" expr "]" } ;
 
 primary     = INT | FLOAT | STR | "true" | "false" | "nil"
             | IDENT [ "@" IDENT ]
+            | IDENT "." IDENT indexes
+            | IDENT indexes
+            | ( "near" | "around" ) "(" IDENT [ indexes ] { "," IDENT } ")"
+            | "burst" "{" expr ":" expr { "," expr ":" expr } "}"
+            | "if" expr "{" expr "}" "else" ( "{" expr "}" | "if" ... )
             | "(" expr ")"
             | "[" [ expr_list ] "]"
             | "?{" expr ":" expr { "," expr ":" expr } "}" ;
@@ -105,10 +117,10 @@ primary     = INT | FLOAT | STR | "true" | "false" | "nil"
 | `int` | 64-bit signed integer (checked arithmetic; overflow = error) | `0`, `-42`, `1000` |
 | `float` | 64-bit floating-point | `3.14`, `7 / 2` (`3.5`) |
 | `bool` | Boolean | `true`, `false` |
-| `str` | UTF-8 string | `"Київ"`, `"a" + 1` (`"a1"`) |
+| `text` | UTF-8 string | `"Київ"`, `"a" + 1` (`"a1"`) |
 | `nil` | Absence of value | `nil` |
 | `list` | Dynamic heterogeneous list | `[1, "a", true]` |
-| `maybe` | Weighted probability distribution (max 64 states, normalized to sum 1.0) | `?{ "sun": 70, "rain": 30 }` |
+| `maybe` | Weighted probability distribution (max 4096 states, normalized to sum 1.0) | `?{ "sun": 70, "rain": 30 }` |
 | `quant` | Compact 8-bit (`TQ8`) or 4-bit (`TQ4`) affine-quantized numeric vector (max 65,536 elements) | `quant8([1, 2, 3])` |
 
 **Division note:** `/` always returns `float` (`7 / 2 == 3.5`). Division or modulo by `0` raises a runtime error.
@@ -180,7 +192,7 @@ All math operations below execute directly on the compressed `TQ8`/`TQ4` buffer 
 
 ## 7. Probabilistic Superposition (`maybe`)
 
-A `maybe` literal `?{ v1: w1, v2: w2, ... }` creates a normalized probability distribution (weights must be `>= 0`, total weight `> 0`, max `64` distinct states).
+A `maybe` literal `?{ v1: w1, v2: w2, ... }` creates a normalized probability distribution (weights must be `>= 0`, total weight `> 0`, max `4096` distinct states).
 
 ### 7.1 Automatic Lifting
 Unary (`-`, `not`) and binary (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `>`, `<=`, `>=`, `and`, `or`) operators automatically apply across all state combinations and merge equal outcomes by summing their probabilities:
@@ -198,7 +210,7 @@ print(chance(sum == 3))  # 0.5
 - `expect(m)`: Expected value $\mathbb{E}[m] = \sum v_i p_i$ (requires numeric states).
 - `entropy(m)`: Shannon entropy $H(m) = -\sum p_i \log_2(p_i)$ in bits (`0.0` for deterministic values).
 
-**Control-flow safety:** Using an unresolved `maybe` directly as the condition of `if` or `while` is a runtime error. Explicitly use `collapse(...)`, `likely(...)`, or `chance(...) > threshold`.
+**Control-flow safety:** Using an unresolved `maybe` as the condition of an `if` or `while` **statement** is a runtime error (an `if` **expression** explodes instead, see section 13). Explicitly use `collapse(...)`, `likely(...)`, or `chance(...) > threshold`.
 
 ---
 
@@ -230,7 +242,7 @@ a = 5   # prints: b changed to 10
 | `zeros(n)` | `int` | `list[float]` | `n` floats `0.0` (max 65,536) |
 | `linspace(a, b, n)` | `(num, num, int)` | `list[float]` | `n` evenly spaced floats in `[a, b]` (max 65,536) |
 | `text(v)` | any | `str` | String representation |
-| `type(v)` | any | `str` | Type name (`"int"`, `"float"`, `"bool"`, `"str"`, `"nil"`, `"list"`, `"maybe"`, `"quant"`) |
+| `type(v)` | any | `str` | Type name (`"int"`, `"float"`, `"bool"`, `"text"`, `"nil"`, `"list"`, `"maybe"`, `"quant"`) |
 | `now()` | none | `int` | Current Unix timestamp in seconds |
 | `now_ms()` | none | `int` | Current Unix timestamp in milliseconds |
 | `seed(n)` | `int` | `nil` | Seed the PRNG used by `collapse()` |
@@ -245,6 +257,12 @@ a = 5   # prints: b changed to 10
 | `expect(m)` | `maybe[num] \| num` | `float` | Expected value |
 | `entropy(m)` | `maybe \| any` | `float` | Shannon entropy in bits |
 | `listen(sec)` | `num` | `nil` | Poll sync channels for `sec` seconds |
+| `sum avg min max` | `list` | `num \| nil` | Skip `nil`; empty list gives `0` for `sum`, `nil` otherwise |
+| `count any all` | `list` | `int` / `bool` | `count`: items that are neither `nil` nor `false` |
+| `count(list, v)` | `(list, any)` | `int` | Items equal to `v` |
+| `join(list, sep)` | `(list, text)` | `text` | Concatenate items |
+| `point(n, v)` | `(int, any)` | `list` | `n` copies of `v`, useful as a coordinate list |
+| `computed()` | none | `int` | How many space cells have been computed so far |
 
 ---
 
@@ -265,10 +283,62 @@ listen(1)
 
 1. **One statement per line.** Never put two statements on the same line (`let a = 1 let b = 2` is invalid).
 2. **No semicolons.** Do not terminate statements with `;`.
-3. **Declare before assigning.** `x = 1` fails unless `let x = ...` (or `sync x = ...`) was declared first.
+3. **Declare what you assign.** `x = 1` fails unless `let x = ...` (anywhere at top level) or an earlier `sync x = ...` exists.
 4. **Top-level declarations only.** `fn`, `flow`, `on`, `sync`, `channel` are only allowed at the top level (never nested inside functions or blocks).
 5. **Immutable `push`.** `push(xs, v)` returns a new list; write `xs = push(xs, v)`. For large numeric vectors, prefer `linspace(a, b, n)` or `zeros(n)` to avoid `O(N^2)` copying.
 6. **Strict booleans in conditions.** `if 1 {}` and `if ?{true: 1, false: 1} {}` are errors; conditions must evaluate to `bool`.
 7. **Read-only built-in dimensions.** Never assign to `x@time`, `x@ver`, `x@prev`, `x@history`, `x@dims`, `x@from`, or `x@via`.
 8. **Use `for i in range(a, b)` for tight loops.** It runs on a zero-allocation fast path in the runtime.
 9. **Max recursion depth:** 2000 frames.
+
+---
+
+## 12. Spaces (`space`)
+
+```tria
+space house[x, y, floor] {
+  action = if danger > 60 { "leave" } else { "calm" }
+  danger = max(near(smoke)) / 2 + smoke
+  smoke = 0
+}
+house.smoke[5, 5, 2] = 80
+print(house.action[0..9, 0..9, 0..9])   # 1000 decisions
+```
+
+- A cell rule applies to **every** point. Rule order does not matter. Cyclic cells are an error.
+- Axes hold `int` or `text`. `space s[d * 100]` declares axes `d1` ... `d100`.
+- Inside a rule: an axis name is the current coordinate; a cell name is that cell at the same point; `here` is the coordinate list.
+- `cell[t: t - 1]` shifts one axis. `cell[t: 0..t]` returns a list. Ranges `a..b` are **inclusive** (unlike `range`).
+- `near(cell [, axes])`: neighbours at +-1 along each integer axis. `around(cell [, axes])`: also diagonals, max 10 axes.
+- Outside: `s.cell[1, 2]` or `s.cell[d7: 1]` (unnamed axes are `0`). A list index supplies several coordinates.
+- `s.cell[...] = v` overrides the rule at those points; only dependent cells are recomputed.
+- Evaluation is lazy: only requested points are computed. Max 10M points per request; dependency chains up to 10,000.
+- Rules are pure: no `print`, `collapse`, `now`, `listen`, or assignments to globals, cells or dimensions.
+- `if` inside a rule is an expression and needs `else`.
+- Folds over a region (`sum avg min max count any all`) accept up to 100M points and never build a list.
+- Regions of 4096+ points use the vector engine. It falls back to the ordinary path for `here`, multi-statement functions, `maybe` and ranges inside rules. Results are identical.
+
+---
+
+## 13. Explosive Evaluation
+
+**Order-free program.** Top-level `let`, `flow`, `fn` and `space` are visible everywhere. A `let` read before its line is computed on demand, once. Statements with effects (`print`, assignment, `listen`) still run in written order.
+
+**`burst`** evaluates every branch whose condition is `true` and returns a list of their values:
+
+```tria
+print(burst { 5 > 1: "a", 5 > 9: "b", true: "c" })   # [a, c]
+```
+
+**`if` over `maybe`** (expression form only) enters all branches and returns a `maybe`. Inside a branch, variables named in the condition hold exactly the state that led there:
+
+```tria
+let x = ?{1: 1, 10: 3}
+print(if x > 5 { x * 2 } else { x - 1 })   # ?{0: 25.0%, 20: 75.0%}
+```
+
+---
+
+## 14. Sync Plugin
+
+Sections 5 (`@from`, `@via`) and 10 are provided by the optional crate `tria-sync`. In a build with `--no-default-features`, `channel`, `sync` and `device` raise an error.

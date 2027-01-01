@@ -1,0 +1,11 @@
+[package]
+name = "tria-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "TRIA language: sync"
+
+[dependencies]
+tria-core = { path = "../core", version = "0.8.0" }
