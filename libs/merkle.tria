@@ -1,0 +1,64 @@
+# Дерево Меркла за RFC 9162 (2.1) із бібліотеки sync, src/merkle.ts.
+# Лист: H(0x00 || d), вузол: H(0x01 || лівий || правий).
+
+let leaf = bytes([0])
+let node = bytes([1])
+
+fn leaf_hash(d) { return sha256(leaf + d) }
+fn node_hash(l, r) { return sha256(node + l + r) }
+
+# Найбільший степінь двійки, менший за n
+fn cut(n) {
+  let k = 1
+  while k * 2 < n { k = k * 2 }
+  return k
+}
+fn root_of(hs, lo, hi) {
+  if hi == lo { return sha256(bytes(0)) }
+  if hi - lo == 1 { return hs[lo] }
+  let m = lo + cut(hi - lo)
+  return node_hash(root_of(hs, lo, m), root_of(hs, m, hi))
+}
+fn hashes(leaves) { return leaves |> map(d => leaf_hash(d)) }
+fn root(leaves) { return root_of(hashes(leaves), 0, len(leaves)) }
+
+# Шлях листа m, знизу вгору
+fn path(leaves, m) {
+  if m < 0 or m >= len(leaves) { fail("немає листа " + m) }
+  let hs = hashes(leaves)
+  let lo = 0
+  let hi = len(hs)
+  let up = []
+  while hi - lo > 1 {
+    let k = lo + cut(hi - lo)
+    if m < k {
+      up = [root_of(hs, k, hi)] + up
+      hi = k
+    } else {
+      up = [root_of(hs, lo, k)] + up
+      lo = k
+    }
+  }
+  return up
+}
+
+# Чи є `d` записом номер i у дереві з n записів і коренем `top`
+fn verify(d, i, n, up, top) {
+  if i < 0 or i >= n { return false }
+  let f = i
+  let s = n - 1
+  let r = leaf_hash(d)
+  for p in up {
+    if len(p) != 32 or s == 0 { return false }
+    if f % 2 == 1 or f == s {
+      r = node_hash(p, r)
+      while f % 2 == 0 and f != 0 {
+        f = div(f, 2)
+        s = div(s, 2)
+      }
+    } else { r = node_hash(r, p) }
+    f = div(f, 2)
+    s = div(s, 2)
+  }
+  return s == 0 and r == top
+}

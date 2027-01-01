@@ -55,6 +55,11 @@ pub fn enc(v: &Value, o: &mut Vec<u8>, depth: usize) -> Result<(), String> {
             put(b.len() as u64, o);
             o.extend_from_slice(b);
         }
+        Value::Bytes(b) => {
+            o.push(11);
+            put(b.len() as u64, o);
+            o.extend_from_slice(b);
+        }
         Value::List(l) => {
             o.push(7);
             put(l.len() as u64, o);
@@ -147,6 +152,10 @@ pub fn dec(r: &mut &[u8], depth: usize) -> Option<Value> {
                 m.push((k, dec(r, depth + 1)?));
             }
             Value::map(m)
+        }
+        11 => {
+            let n = get(r)? as usize;
+            crate::bytes::of(take(r, n)?.to_vec())
         }
         _ => return None,
     })

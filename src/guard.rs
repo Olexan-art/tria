@@ -57,3 +57,26 @@ pub fn limit_time(secs: u64) {
         stop("програма вичерпала ліміт часу\n")
     });
 }
+
+/// Випадкові байти операційної системи, придатні для ключів.
+#[cfg(windows)]
+pub fn random(n: usize) -> Result<Vec<u8>, String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        /// RtlGenRandom
+        fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
+    }
+    let mut b = vec![0; n];
+    let len = u32::try_from(n).map_err(|_| "забагато байтів")?;
+    // SAFETY: система пише рівно `len` байтів у буфер цієї ж довжини.
+    if unsafe { SystemFunction036(b.as_mut_ptr(), len) } == 0 {
+        return Err("система не дала випадкових чисел".into());
+    }
+    Ok(b)
+}
+#[cfg(not(windows))]
+pub fn random(n: usize) -> Result<Vec<u8>, String> {
+    let mut b = vec![0; n];
+    let r = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b));
+    r.map(|_| b).map_err(|e| e.to_string())
+}

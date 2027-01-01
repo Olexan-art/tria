@@ -1,17 +1,18 @@
 //! Файли, ввід і аргументи для програм TRIA.
 use std::path::{Path, PathBuf};
-use tria_core::{plugin::Host, value::Value};
+use tria_core::{bytes, plugin::Host, value::Value};
 
 pub struct System {
-    /// false у режимі --safe.
+    /// Файли й мережа: false у режимі --safe.
     pub files: bool,
     pub args: Vec<String>,
+    pub web: crate::http::Client,
 }
 
 impl Host for System {
     fn call(&mut self, name: &str, a: &[Value]) -> Result<Value, String> {
-        if !self.files && name.contains("file") {
-            return Err(format!("{}(): у режимі --safe файли недоступні", name));
+        if !self.files && !["args", "read_line", "random_bytes", "sleep"].contains(&name) {
+            return Err(format!("{}(): у режимі --safe файли й мережа недоступні", name));
         }
         let bad = |p: &str, e: std::io::Error| format!("{}: {}", p, e);
         Ok(match (name, a) {
@@ -28,10 +29,52 @@ impl Host for System {
                 std::fs::write(p, s).map_err(|e| bad(p, e))?;
                 Value::Nil
             }
+            ("read_bytes", [Value::Str(p)]) => bytes::of(std::fs::read(p).map_err(|e| bad(p, e))?),
+            ("write_bytes", [Value::Str(p), Value::Bytes(b)]) => {
+                std::fs::write(p, b.as_slice()).map_err(|e| bad(p, e))?;
+                Value::Nil
+            }
+            ("list_files", [Value::Str(p)]) => {
+                let mut all = vec![];
+                walk(Path::new(p), "", &mut all).map_err(|e| bad(p, e))?;
+                all.sort();
+                Value::list(all.into_iter().map(Value::Str).collect())
+            }
+            ("sleep", [v]) => match v.num()? {
+                s if (0.0..=3600.0).contains(&s) => {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(s));
+                    Value::Nil
+                }
+                _ => return Err("sleep(): від 0 до 3600 секунд".into()),
+            },
+            ("random_bytes", [Value::Int(n)]) if (0..=1 << 20).contains(n) => bytes::of(crate::guard::random(*n as usize)?),
+            ("fetch", [u @ Value::Str(_)]) => match self.call("fetch_all", &[Value::list(vec![u.clone()]), Value::Int(1)])? {
+                Value::List(l) => l[0].clone(),
+                v => v,
+            },
+            ("fetch_all", [Value::List(l), Value::Int(n)]) if (1..=64).contains(n) => {
+                let urls = l.iter().map(|v| if let Value::Str(s) = v { Ok(s.clone()) } else { Err("fetch_all(): адреса має бути текстом") });
+                self.web.all(&urls.collect::<Result<Vec<_>, _>>()?, *n as usize)
+            }
             ("file_exists", [Value::Str(p)]) => Value::Bool(Path::new(p).exists()),
             _ => return Err(format!("{}(): не ті аргументи", name)),
         })
     }
+}
+
+/// Усі файли папки та її підпапок; шляхи з `/`. За посиланнями не ходить.
+fn walk(dir: &Path, at: &str, out: &mut Vec<String>) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = format!("{}{}", at, e.file_name().to_string_lossy());
+        let kind = e.file_type()?;
+        if kind.is_dir() {
+            walk(&e.path(), &(name + "/"), out)?;
+        } else if kind.is_file() {
+            out.push(name);
+        }
+    }
+    Ok(())
 }
 
 /// Читає модулі. Шлях рахується від файла, де стоїть import.

@@ -1,0 +1,51 @@
+# Перевірка libs/noise.tria векторами бібліотеки hromada (Apache 2.0): кожне повідомлення байт у байт
+import "../noise.tria" as noise
+fn check(v) {
+  let at = []
+  for k in range(0, 4) {
+    if contains(v.protocol_name, "psk" + k) { at = push(at, k) }
+  }
+  let ik = get(v, "init_psks", []) |> map(x => unhex(x))
+  let rk = get(v, "resp_psks", []) |> map(x => unhex(x))
+  let a = noise.start(true, unhex(v.init_static), unhex(v.init_prologue), unhex(v.init_ephemeral), at, ik)
+  let b = noise.start(false, unhex(v.resp_static), unhex(v.resp_prologue), unhex(v.resp_ephemeral), at, rk)
+  let ok = 0
+  for k in range(0, 3) {
+    let m = v.messages[k]
+    let w = noise.write(if k % 2 == 0 { a } else { b }, unhex(m.payload))
+    let r = noise.read(if k % 2 == 0 { b } else { a }, w.out)
+    if hex(w.out) == m.ciphertext and hex(r.out) == m.payload { ok = ok + 1 }
+    if k % 2 == 0 {
+      a = w.st
+      b = r.st
+    } else {
+      b = w.st
+      a = r.st
+    }
+  }
+  if get(v, "handshake_hash", hex(a.done.hash)) != hex(b.done.hash) { ok = -100 }
+  # транспортні повідомлення
+  for k in range(3, len(v.messages)) {
+    let m = v.messages[k]
+    let key = if k % 2 == 0 { a.done.send } else { b.done.send }
+    let n = bytes(4) + int_bytes(div(k, 2) - if k % 2 == 0 { 2 } else { 1 }, 8)
+    if hex(seal(key, n, bytes(0), unhex(m.payload))) == m.ciphertext { ok = ok + 1 }
+  }
+  return [v.protocol_name, ok, len(v.messages)]
+}
+let all = push(from_json(read_file("noise-xxpsk-25519-chachapoly-sha256.json")), from_json(read_file("noise-xx-25519-chachapoly-sha256.json")))
+for v in all {
+  let r = check(v)
+  if r[1] != r[2] { fail("не збіглося: " + r) }
+}
+# Зіпсоване повідомлення має зупинити рукостискання
+let a = noise.start(true, bytes(range(1, 33)), bytes("p"), bytes(range(33, 65)), [], [])
+let b = noise.start(false, bytes(range(65, 97)), bytes("p"), bytes(range(97, 129)), [], [])
+let m = noise.write(a, bytes(0))
+let m2 = noise.write(noise.read(b, m.out).st, bytes("hi"))
+for i in [0, 40, len(m2.out) - 1] {
+  let bad = m2.out
+  bad[i] = bxor(bad[i], 1)
+  if try { utf8(noise.read(m.st, bad).out) } else { "ні" } != "ні" { fail("прийнято зіпсоване: " + i) }
+}
+print("ok", len(all))

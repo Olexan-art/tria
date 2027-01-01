@@ -1,0 +1,30 @@
+# Дерево RFC 9162 і версії з бібліотеки sync. Корінь звірено з @hromada/sync 0.7.2
+import "../merkle.tria" as merkle
+import "../versions.tria" as vers
+fn same(a, b, what) {
+  if a != b { fail(what + ": " + a + " замість " + b) }
+  return true
+}
+let leaves = range(0, 20000) |> map(i => bytes("record " + i))
+let top = merkle.root(leaves)
+same(hex(top), "862930b69c27dd8e3b2575ba8a622b9062f5012dc5d56d3ece2e9a75bd600754", "корінь")
+for n in [1, 2, 3, 7, 8, 13] {
+  let l = slice(leaves, 0, n)
+  let r = merkle.root(l)
+  for i in range(0, n) {
+    let up = merkle.path(l, i)
+    same(merkle.verify(l[i], i, n, up, r), true, "доказ")
+    same(merkle.verify(leaves[n], i, n, up, r), false, "чужий запис")
+  }
+}
+for v in [0, 1, 127, 128, 300, 16384, 9007199254740991] {
+  let b = vers.put_uint(bytes(0), v)
+  same(vers.get_uint(b, 0), [v, len(b)], "LEB128")
+}
+same(hex(vers.put_uint(bytes(0), 300)), "ac02", "LEB128")
+same(vers.compare({a: 1}, {a: 1}), "equal", "версії")
+same(vers.compare({a: 1}, {a: 2, b: 1}), "before", "версії")
+same(vers.compare({a: 2}, {a: 1}), "after", "версії")
+same(vers.compare({a: 2}, {a: 1, b: 1}), "concurrent", "версії")
+same(vers.merge({a: 2, c: 1}, {a: 1, b: 5}), {a: 2, b: 5, c: 1}, "злиття")
+print("ok")

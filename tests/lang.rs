@@ -29,6 +29,33 @@ fn basics() {
     assert_eq!(out("let a = 2\nif a == 1 { print(1) } else if a == 2 { print(2) } else { print(3) }"), "2");
 }
 #[test]
+fn bytes_and_bits() {
+    assert_eq!(out("let b = bytes([1, 2, 255])\nb[0] = 0xff\nb = push(b, 7)\nprint(hex(b), b[1], len(b), b == unhex(\"ff02ff07\"), type(b), b + bytes(1))"), "ff02ff07 2 4 true bytes <5 байтів: ff02ff0700>");
+    assert_eq!(out("print(band(12, 10), bor(12, 10), bxor(12, 10), shl(1, 40), shr(0 - 1, 63), rotl32(0x80000001, 1))"), "8 14 6 1099511627776 1 3");
+    assert_eq!(out("let b = bytes(\"їжак\")\nprint(len(b), utf8(b), utf8(slice(b, 1, 3)), find(b, \"ж\"), find(\"їжак\", \"ж\"), find(b, \"ж\", 3), find(\"abca\", \"a\", 1), contains(b, \"ак\"))"), "8 їжак nil 2 1 -1 3 true");
+    assert_eq!(out("let b = int_bytes(0x0102, 4) + f64_bytes(1.5)\nprint(hex(b), read_int(b, 0, 4), read_f64(b, 4))\nlet a = bytes(2)\nlet c = a\nc[1] = 9\nprint(a, c)"), "02010000000000000000f83f 258 1.5|<2 байтів: 0000> <2 байтів: 0009>");
+    for bad in ["bytes([256])", "bytes(3)[3]", "shl(1, 64)", "unhex(\"abc\")", "read_int(bytes(3), 1, 4)", "band(1.5, 1)", "find(1, 2)", "let b = bytes(1)\nb[0] = 300", "0xg", "to_json(bytes(1))"] {
+        assert!(run(bad).is_err(), "{bad}");
+    }
+}
+
+/// Еталони: RFC 8439 (2.8.2), RFC 4231 (2), FIPS 180; для X25519 відповіді з hromada (src/prim.ts).
+#[test]
+fn crypto_matches_rfc() {
+    assert_eq!(out("print(hex(sha256(bytes(\"abc\"))))"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq!(out("print(hex(hmac256(bytes(\"Jefe\"), bytes(\"what do ya want for nothing?\"))))"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    assert_eq!(
+        out("let a = bytes(range(1, 33))\nlet p = bytes(range(65, 97))\nprint(hex(x25519_public(a)))\nprint(hex(x25519(a, p)), x25519(a, x25519_public(p)) == x25519(p, x25519_public(a)))"),
+        "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c|4655869c6f56387f6f3faa8e55e940d1b7e8053b10641daf0b33763efcd4a634 true"
+    );
+    let s = "let k = bytes(range(128, 160))\nlet n = unhex(\"070000004041424344454647\")\nlet ad = unhex(\"50515253c0c1c2c3c4c5c6c7\")\nlet t = bytes(\"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.\")\nlet c = seal(k, n, ad, t)\n";
+    assert_eq!(out(&format!("{s}print(hex(slice(c, 0, 16)), hex(slice(c, len(t), len(c))), open(k, n, ad, c) == t)\nc[3] = bxor(c[3], 1)\nprint(open(k, n, ad, c))")), "d31a8d34648e60db7b86afbc53ef7ec2 1ae10b594f09e26a7e902ecbd0600691 true|nil");
+    assert!(run("print(x25519(bytes(32), bytes(32)))").is_err());
+    // Довжини навколо меж блоків: 64 і 512 байтів
+    assert_eq!(out("let k = sha256(bytes(1))\nlet n = bytes(12)\nprint(all(range(0, 1100) |> map(i => open(k, n, bytes(i % 40), seal(k, n, bytes(i % 40), bytes(i))) == bytes(i))))"), "true");
+}
+
+#[test]
 fn errors_not_panics() {
     for s in ["let = 1", ")(", "print(", "\"", "1 / 0", "x = 1", "[1][5]", "9223372036854775807 + 1", "if 1 {}", "}",
         "fn f() { return f() }\nf()", "flow a = b\nflow b = a\nprint(a)", "let a = 1 let b = 2", "?{}", "return 1",
@@ -621,6 +648,10 @@ fn compiled_functions_equal_interpreted() {
         "fn f(n) {\nlet x = 9\nlet l = [1, 2, 3] |> filter(x => x > n) |> map(x => x * 10 + n)\nreturn [l, x]\n}", "fn f(n) { return [1, 2] |> filter(x => n) }", "fn f(n) { return ?{1: 1, 5: 1} |> map(x => x + n) }",
         "fn f(n) {\nif n == 5 { fail(\"п'ять: \" + n) }\nreturn n\n}", "fn f(n) { return try { h(n) } else e { e + \"!\" } }\nfn h(n) { return 10 / (n - 3) }", "fn f(n) {\ntry {\nlet q = [1][n]\nreturn q\n} else e { return e }\n}",
         "fn f(n) { return [3, n, 1] |> sort(x => 0 - x) }", "fn f(n) { return len(n) }", "fn f(n) { return len(\"їжак\") + n }",
+        "fn f(n) { return [band(n, 6), bor(n, 8), bxor(n, -1), shl(1, n), shr(-1, n), rotl32(0xf0000001, n)] }", "fn f(n) {\nlet b = bytes(4)\nb[1] = n * 50\nlet c = b + bytes(\"ї\")\nb[0] = 1\nreturn [b, c, find(c, \"ї\"), slice(c, 1, n), c[n]]\n}",
+        "fn f(n) {\nlet b = bytes(range(0, 200))\nlet t = 0\nlet w = [0, 0.5, 3]\nfor i in range(0, 200) {\nt = band(t * 31 + b[i] + n, 0xffff)\nw[i % 3] = w[i % 3] + t\n}\nreturn [t, w]\n}",
+        "fn f(n) {\nlet l = []\nfor i in range(0, 90) { l = push(l, if i == 80 { \"x\" } else { i * n }) }\nlet t = 0\nlet i = 0\nwhile i < len(l) {\nt = t + l[i]\ni = i + 1\n}\nreturn t\n}", "fn f(n) {\nlet a = [n]\na = g1(a, a)\nlet b = a\na = g1(a, 7)\nreturn [a, b]\n}\nfn g1(l, v) { return push(l, v) }",
+        "fn f(n) { return [split(\" a  b\\r\\n\" + n), lower(bytes(\"AЇ\")), hex(sha256(bytes(\"\" + n)))] }",
     ];
     for body in fns {
         for call in ["f(0)", "f(3)", "f(5)", "f(12)", "f(2.5)", "f(\"q\")", "range(0, 20) |> map(v => f(v))"] {

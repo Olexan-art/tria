@@ -127,6 +127,7 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                         s.push(match c.get(i) {
                             Some('n') => '\n',
                             Some('t') => '\t',
+                            Some('r') => '\r',
                             Some('"') => '"',
                             Some('\\') => '\\',
                             _ => return Err(format!("Рядок {}: невідома послідовність після \\", line)),
@@ -143,6 +144,15 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             }
             i += 1;
             out.push((Tok::Lit(Value::Str(s)), line));
+        } else if ch == '0' && c.get(i + 1) == Some(&'x') {
+            let st = i;
+            i += 2;
+            while i < c.len() && c[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            let t: String = c[st + 2..i].iter().collect();
+            let n = i64::from_str_radix(&t, 16).map_err(|_| format!("Рядок {}: погане шістнадцяткове число 0x{}", line, t))?;
+            out.push((Tok::Lit(Value::Int(n)), line));
         } else if ch.is_ascii_digit() {
             let st = i;
             while i < c.len() && c[i].is_ascii_digit() {

@@ -1,0 +1,141 @@
+# Noise XX (Noise_XX_25519_ChaChaPoly_SHA256) із бібліотеки hromada, src/noise.ts.
+# Ті самі байти на дроті: перевірено тими самими векторами (libs/test).
+#   -> e
+#   <- e, ee, s, es
+#   -> s, se
+# Стан рукостискання є звичайним значенням: кожен крок повертає {st, out}.
+
+let none = bytes(0)
+
+fn hkdf(ck, ikm, n) {
+  let temp = hmac256(ck, ikm)
+  let out = []
+  let last = none
+  for i in range(1, n + 1) {
+    last = hmac256(temp, last + bytes([i]))
+    out = push(out, last)
+  }
+  return out
+}
+
+fn name(at) {
+  let psk = join(at |> map(a => "psk" + a), "+")
+  return "Noise_XX" + psk + "_25519_ChaChaPoly_SHA256"
+}
+
+# initiator: хто починає; s, e: секретні ключі (постійний і одноразовий);
+# at, keys: місця та значення спільних ключів psk (або [], [])
+fn start(initiator, s, prologue, e, at, keys) {
+  let b = bytes(name(at))
+  let h = if len(b) <= 32 { b + bytes(32 - len(b)) } else { sha256(b) }
+  return {
+    initiator: initiator, s: s, s_pub: x25519_public(s), e: e, e_pub: x25519_public(e),
+    ck: h, h: sha256(h + prologue), k: nil, n: 0, re: nil, rs: nil, step: 0, at: at, keys: keys, used: 0, done: nil
+  }
+}
+
+fn mix_hash(st, d) {
+  st.h = sha256(st.h + d)
+  return st
+}
+fn mix_key(st, ikm) {
+  let o = hkdf(st.ck, ikm, 2)
+  st.ck = o[0]
+  st.k = o[1]
+  st.n = 0
+  return st
+}
+fn nonce(n) { return bytes(4) + int_bytes(n, 8) }
+
+fn enc(st, plain) {
+  let out = plain
+  if st.k != nil {
+    out = seal(st.k, nonce(st.n), st.h, plain)
+    st.n = st.n + 1
+  }
+  return {st: mix_hash(st, out), out: out}
+}
+fn dec(st, data) {
+  let out = data
+  if st.k != nil {
+    out = open(st.k, nonce(st.n), st.h, data)
+    if out == nil { fail("noise: позначка не збіглася") }
+    st.n = st.n + 1
+  }
+  return {st: mix_hash(st, data), out: out}
+}
+
+fn psk_at(st, pos) {
+  if not contains(st.at, pos) { return st }
+  let o = hkdf(st.ck, st.keys[st.used], 3)
+  st.used = st.used + 1
+  st.ck = o[0]
+  st = mix_hash(st, o[1])
+  st.k = o[2]
+  st.n = 0
+  return st
+}
+fn e_token(st, pub) {
+  st = mix_hash(st, pub)
+  if len(st.at) > 0 { st = mix_key(st, pub) }
+  return st
+}
+
+fn my_turn(st) { return st.done == nil and (st.step % 2 == 0) == st.initiator }
+
+fn write(st, payload) {
+  if not my_turn(st) { fail("noise: зараз черга іншої сторони") }
+  let out = none
+  if st.step == 0 {
+    st = psk_at(st, 0)
+    st = psk_at(e_token(st, st.e_pub), 1)
+    out = st.e_pub
+  } else {
+    if st.step == 1 {
+      st = mix_key(e_token(st, st.e_pub), x25519(st.e, st.re))
+      out = st.e_pub
+    }
+    let c = enc(st, st.s_pub)
+    st = mix_key(c.st, x25519(st.s, st.re))
+    st = psk_at(st, st.step + 1)
+    out = out + c.out
+  }
+  let c = enc(st, payload)
+  return {st: next(c.st), out: out + c.out}
+}
+
+fn read(st, msg) {
+  if my_turn(st) or st.done != nil { fail("noise: зараз не черга читати") }
+  let least = [32, 96, 64]
+  if len(msg) < least[st.step] { fail("noise: закоротке повідомлення") }
+  let at = 0
+  if st.step == 0 {
+    st = psk_at(st, 0)
+    st.re = slice(msg, 0, 32)
+    st = psk_at(e_token(st, st.re), 1)
+    at = 32
+  } else {
+    if st.step == 1 {
+      st.re = slice(msg, 0, 32)
+      st = mix_key(e_token(st, st.re), x25519(st.e, st.re))
+      at = 32
+    }
+    let c = dec(st, slice(msg, at, at + 48))
+    st = c.st
+    st.rs = c.out
+    st = psk_at(mix_key(st, x25519(st.e, st.rs)), st.step + 1)
+    at = at + 48
+  }
+  let c = dec(st, slice(msg, at, len(msg)))
+  return {st: next(c.st), out: c.out}
+}
+
+fn next(st) {
+  st.step = st.step + 1
+  if st.step == 3 {
+    let k = hkdf(st.ck, none, 2)
+    let mine = if st.initiator { 0 } else { 1 }
+    st.done = {send: k[mine], recv: k[1 - mine], remote: st.rs, hash: st.h}
+  }
+  return st
+}

@@ -1,0 +1,29 @@
+import "../crawl.tria" as crawl
+fn same(a, b, what) {
+  if a != b { fail(what + ": " + a + " замість " + b) }
+  return true
+}
+let base = crawl.split_url("https://Site.ua/a/b/c.html?x=1")
+let want = {"d.html": "/a/b/d.html", "../d": "/a/d", "../../../d/": "/d/", "./": "/a/b/", "/z/./y/../q?r=/../s": "/z/q?r=/../s", "?p=2": "/a/b/c.html?p=2", "e#top": "/a/b/e", "x&amp;y=1": "/a/b/x&y=1", "two words": "/a/b/two%20words"}
+for h in want { same(crawl.resolve(base, h), "https://site.ua" + want[h], h) }
+same(crawl.resolve(base, "//cdn.ua/x"), "https://cdn.ua/x", "//")
+same(crawl.resolve(base, "HTTP://Other.ua"), "http://other.ua/", "інший сайт")
+for h in ["", "#a", "mailto:a@b.c", "javascript:void(0)", "tel:1", "ftp://x/"] { same(crawl.resolve(base, h), nil, h) }
+
+let html = "<!DOCTYPE html><HTML lang=uk><head><title>A &amp; B\n  c</title><meta content='d > e' name=\"Description\"><meta name=robots content=none><link rel=canonical href=/c></head><body><!-- <a href=/no> --><h1>Раз</h1><script>if (1<2) { '<a href=/no2>' }</script><a title='x > \"y' href=\"/one\">два</a> 3 < 4 <SCRIPT>\"<a href=/no4>\"</SCRIPT><a data-href=/no3 HREF=x>три</a><a href=https://www.site.ua/w>w</a><a href=//far.ua/>f</a><img src=a><img alt='' src=b></body></html>"
+let p = crawl.parse(bytes(html), "https://site.ua/a/")
+same([p.title, p.description, p.canonical, p.noindex, p.h1, p.lang, p.images, p.no_alt, p.external], ["A & B c", "d > e", "https://site.ua/c", true, 1, "uk", 2, 1, 1], "сторінка")
+same(p.links, ["https://site.ua/one", "https://site.ua/a/x", "https://www.site.ua/w"], "посилання")
+same(p.words, 8, "слова")
+for cut in range(0, len(bytes(html))) { let z = crawl.parse(slice(bytes(html), 0, cut), "https://site.ua/") }
+
+let r = crawl.rules("User-agent: *\nDisallow: /\n\nUser-agent: bot\nUser-agent: TRIA # ми\nDisallow: /a*b$\nDisallow: /p/\nAllow: /p/ok\nDisallow:\nSitemap: https://site.ua/s.xml\n")
+same(r.maps, ["https://site.ua/s.xml"], "карта сайту")
+let paths = {"/": true, "/a1b": false, "/a1bc": true, "/p/x": false, "/p/ok/1": true}
+for k in paths { same(crawl.allowed(r.rules, k), paths[k], k) }
+same(crawl.allowed(crawl.rules("user-agent: *\ndisallow: /").rules, "/x"), false, "усім закрито")
+# Вага: сторінка, на яку посилаються всі, найважча; разом рівно 1
+let w = crawl.weigh([{url: "a", to: nil, links: ["b"]}, {url: "b", to: nil, links: []}, {url: "c", to: "b", links: []}])
+same(w |> map(x => x.links_in), [0, 2, 0], "посилання")
+same(abs(sum(w |> map(x => x.rank)) - 1) < 0.000001 and w[1].rank > w[0].rank, true, "вага")
+print("ok")

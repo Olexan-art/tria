@@ -1,5 +1,6 @@
 mod guard;
 mod host;
+mod http;
 
 use std::io::{BufRead, Write};
 use tria_core::{interp::Interp, modules::Linker, parser::parse, value::Value};
@@ -52,7 +53,7 @@ fn real() -> i32 {
     };
     let start = |args: &[&str]| {
         let mut i = new_interp(safe);
-        i.host = Some(Box::new(host::System { files: !safe, args: args.iter().map(|s| s.to_string()).collect() }));
+        i.host = Some(Box::new(host::System { files: !safe, args: args.iter().map(|s| s.to_string()).collect(), web: Default::default() }));
         i
     };
     let r = match a.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {

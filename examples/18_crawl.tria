@@ -1,0 +1,15 @@
+# Обхід сайту: tria run examples/18_crawl.tria https://example.com/ 100
+# Не більше 5 запитів на секунду, з повагою до robots.txt
+import "../libs/crawl.tria" as crawl
+
+let a = args()
+if len(a) == 0 { fail("яку адресу обійти? tria run examples/18_crawl.tria https://example.com/ 100") }
+let r = crawl.site(a[0], {max: if len(a) > 1 { num(a[1]) } else { 50 }})
+print("сторінок:", len(r.pages), " лишилось у черзі:", r.left, " закрито robots.txt:", r.shut, " секунд:", r.seconds)
+
+let bad = crawl.problems(r.pages)
+for k in bad {
+  if len(bad[k]) > 0 { print(k + ":", len(bad[k]), " наприклад", bad[k][0]) }
+}
+print("найвагоміші сторінки:")
+for p in slice(r.pages |> sort(p => 0 - p.rank), 0, 5) { print(" ", round(p.rank * 10000) / 100, "%", p.url) }

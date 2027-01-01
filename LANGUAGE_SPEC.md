@@ -1,4 +1,4 @@
-# TRIA Language Specification (v0.12)
+# TRIA Language Specification (v0.13)
 
 > **Audience:** Human developers and AI coding agents.
 > Read this specification to write valid, idiomatic, bug-free `.tria` programs on the first try.
@@ -34,7 +34,7 @@ Flags go before the file name; everything after it belongs to the program.
 
 | Flag | Effect |
 |---|---|
-| `--safe` | No network, no `read_file` / `write_file` / `file_exists`, imports only from the program's own folder; 1024 MB and 60 s unless set explicitly |
+| `--safe` | No network, no file functions (section 19), imports only from the program's own folder; 1024 MB and 60 s unless set explicitly |
 | `--mem MB` | Heap limit in megabytes |
 | `--time S` | Wall-clock limit in seconds |
 
@@ -51,11 +51,11 @@ A program that exceeds a limit is stopped with exit code `3`. Ordinary errors gi
 - **Reserved Keywords:**
   `let`, `flow`, `sync`, `via`, `channel`, `device`, `fn`, `on`, `if`, `else`, `while`, `for`, `in`, `return`, `break`, `true`, `false`, `nil`, `and`, `or`, `not`, `space`, `burst`, `import`, `try`
 - **Literals:**
-  - `int`: 64-bit signed integer (`0`, `42`, `-7`). Overflow raises a runtime error.
+  - `int`: 64-bit signed integer (`0`, `42`, `-7`, `0xff`). Overflow raises a runtime error.
   - `float`: 64-bit IEEE-754 float (`3.14`, `0.5`).
   - `bool`: `true`, `false`.
   - `nil`: `nil`.
-  - `text`: double-quoted UTF-8 string (`"hello\n"`, escapes: `\n`, `\t`, `\"`, `\\`).
+  - `text`: double-quoted UTF-8 string (`"hello\n"`, escapes: `\n`, `\r`, `\t`, `\"`, `\\`).
 
 ### 3.2 Formal Grammar (EBNF)
 
@@ -144,11 +144,13 @@ primary     = INT | FLOAT | TEXT | "true" | "false" | "nil"
 | `nil` | Absence of value | `nil` |
 | `list` | Dynamic heterogeneous list | `[1, "a", true]` |
 | `map` | Text keys to any values, always in alphabetical key order | `{name: "Олег", tags: [1, 2]}` |
+| `bytes` | Bytes, `b[i]` is an `int` from 0 to 255 (section 22) | `bytes("Київ")`, `bytes([1, 0xff])` |
 | `maybe` | Weighted probability distribution (max 4096 states, normalized to sum 1.0) | `?{ "sun": 70, "rain": 30 }` |
 | `quant` | Compact 8-bit (`TQ8`) or 4-bit (`TQ4`) affine-quantized numeric vector (max 65,536 elements) | `quant8([1, 2, 3])` |
 | `qubits` | Quantum register of 1 to 20 qubits (complex amplitudes) | `qubits(2)` |
 
 **Division note:** `/` always returns `float` (`7 / 2 == 3.5`). Division or modulo by `0` raises a runtime error.
+**Equality:** numbers compare by value at any depth: `1 == 1.0` and `[1] == [1.0]` are `true`.
 **String concatenation:** `+` with either operand as `text` converts the other operand to string and concatenates (`"v=" + 1` -> `"v=1"`).
 
 ---
@@ -260,7 +262,7 @@ a = 5   # prints: b changed to 10
 | Function | Arguments | Return | Notes |
 |---|---|---|---|
 | `print(...)` | any count | `nil` | Prints space-separated values + newline |
-| `len(x)` | `list \| map \| text \| quant` | `int` | Character count for `text`, element count for `list`/`quant` |
+| `len(x)` | `list \| map \| text \| bytes \| quant` | `int` | Character count for `text`, element count for `list`/`quant` |
 | `size(v)` | any | `int` | Wire-encoded byte size of value |
 | `push(list, v)` | `(list, any)` | `list` | Returns a new list with `v` appended (immutable) |
 | `range(a, b)` | `(int, int)` | `list[int]` | Half-open `[a, b)`, max 10M. Zero-alloc fast path in `for i in range(a, b)` |
@@ -453,9 +455,10 @@ for key in user { print(key, user[key]) }
 | `get(m, k, default)`, `get(list, i, default)` | Read without an error |
 | `m1 + m2` | Merge; values of `m2` win |
 | `to_json(v)`, `from_json(text)` | `maybe`, `quant`, `qubits`, NaN have no JSON form |
+| `split(s)` | Words: splits at any run of whitespace |
 | `split(s, sep)`, `join(list, sep)`, `trim(s)`, `upper(s)`, `lower(s)`, `replace(s, a, b)` | |
 | `contains(text, part)`, `contains(list, v)` | `bool` |
-| `slice(x, from, to)` | Part of a `text` or `list`, `to` excluded |
+| `slice(x, from, to)` | Part of a `text`, `list` or `bytes`, `to` excluded |
 | `sort(list)`, `sort(list, x => key)` | Ascending, stable; the values or keys are all numbers or all text |
 | `num(text)` | `int`, `float` or `nil` if it is not a number |
 
@@ -479,7 +482,16 @@ print(geo.area(3, 4), geo.scale)
 | `args()` | Command-line arguments after the file name, `list[text]` |
 | `read_line()` | One line from standard input, `nil` at the end |
 
-They are not allowed inside space rules, and `--safe` disables file access.
+| `read_bytes(path)`, `write_bytes(path, bytes)` | The same for `bytes` |
+| `list_files(folder)` | Paths of all files inside, including subfolders |
+| `fetch(url)` | HTTP GET, returns a map (below) |
+| `fetch_all(urls, n)` | Up to `n` (1 to 64) requests at a time; results keep the order of `urls` |
+| `random_bytes(n)` | Random bytes of the operating system, suitable for keys |
+| `sleep(seconds)` | Pause |
+
+They are not allowed inside space rules, and `--safe` disables files and `fetch`.
+
+`fetch` returns `{url, status, headers, body, ms, error}`: `body` is `bytes`, header names are lowercase, `error` is `""` on success. It does not raise an error when the server fails: then `status` is `0` and `error` holds the reason. Redirects are not followed (`status` 301, `headers.location`). Limits: 20 MB and 15 s per answer. `https://` uses the `curl` program of the system.
 
 ## 20. Errors: `try` and `fail`
 
@@ -503,7 +515,43 @@ try {
 
 ## 21. Performance Notes
 
+- Loops over numbers, `bytes` and lists of numbers inside such a function are translated further, into typed code without allocation: 1,000,000 steps of `while` take about 16 ms. A call to your own function inside the loop, a map or text keeps the loop on the ordinary compiled path.
+- `b = b + part`, `l = push(l, v)` and `l = f(l, x)` inside a function change the buffer in place.
 - Functions that change only their own variables (numbers, text, lists, maps, calls to similar functions) are translated once and run several times faster. Put hot loops in such a function instead of the top level: a function that assigns to a global variable, prints or reads a space runs on the ordinary path.
 - `map` and `filter` over lists are translated together with the function around them. A function that uses `try` or `sort` with an arrow runs on the ordinary path.
 - `sum avg min max count any all` over a region keep only running totals, so 100M points need a few tens of megabytes.
 - Changing a global variable recomputes only the cells of rules that read it, directly or through other rules.
+
+## 22. Bytes, Bits and Cryptography
+
+```tria
+let b = bytes("Hi") + bytes([33, 0xff])
+print(len(b), b[0], hex(b))          # 4 72 486921ff
+b[0] = 104                           # change one byte
+print(find(b, "i"), utf8(slice(b, 0, 3)))   # 1 hi!
+```
+
+| Function | Meaning |
+|---|---|
+| `bytes(text)`, `bytes(list)`, `bytes(n)` | UTF-8 of a text, numbers 0 to 255, `n` zeros |
+| `utf8(b)`, `utf8_lossy(b)` | Text; `utf8` gives `nil` if the bytes are not valid UTF-8 |
+| `hex(b)`, `unhex(text)` | |
+| `b1 + b2`, `push(b, n)`, `slice(b, from, to)`, `contains(b, part)` | As for lists; `lower` and `upper` change ASCII letters only |
+| `find(x, part [, from])` | Position in `bytes` or `text`, `-1` if absent |
+| `int_bytes(v, n)`, `read_int(b, at, n)`, `f64_bytes(v)`, `read_f64(b, at)` | Little-endian numbers |
+| `band bor bxor (a, b)`, `shl shr (a, k)`, `rotl32(a, k)` | Bit operations on `int`; `shr` fills with zeros |
+| `sha256(b)`, `hmac256(key, b)` | 32 bytes |
+| `x25519_public(secret)`, `x25519(secret, public)` | Key agreement, RFC 7748 |
+| `seal(key, nonce, aad, data)`, `open(key, nonce, aad, data)` | ChaCha20-Poly1305, RFC 8439: 32-byte key, 12-byte nonce. `open` gives `nil` if the data was changed |
+
+- **Never use one nonce twice with the same key.**
+- The cryptography is checked against known answers and against Node.js, but has had no independent security audit.
+
+## 23. Libraries (`libs/`)
+
+| File | What it does |
+|---|---|
+| `crawl.tria` | Site crawler: `site(url, {max, at_once, pace, depth, sitemap})`, `problems(pages)`, `parse(body, url)`. Follows robots.txt, 5 requests per second by default. Does not run JavaScript |
+| `noise.tria` | Noise XX handshake with optional PSK, byte-compatible with `hromada` |
+| `merkle.tria`, `versions.tria` | RFC 9162 tree with proofs, LEB128, version vectors, as in `@hromada/sync` |
+| `recpack.tria` | RPT1 tables readable by `@hromada/recpack` (stored without zstd compression), FastCDC |
