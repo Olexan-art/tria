@@ -617,7 +617,10 @@ fn compiled_functions_equal_interpreted() {
         "fn f(n) { return h(n, 1) + h(n) }\nfn h(a, b) { return a }", "fn f(n) { return h(n, 1) }\nfn h(a, b) {\nif a == 0 { return b }\nreturn f(a - 1) + 1\n}", "fn f(n) {\nlet m = ?{1: 1, n: 1}\nreturn m + n\n}",
         "fn f(n) { return u + n }", "fn f(n) { return if u > n { 1 } else { 2 } }", "fn f(n) {\ng = g + n\nreturn g\n}", "fn f(n) { return sqrt(n - 5) }", "fn f(n) { return x(n) }\nfn x(n) { break }",
         "fn f(n) {\nlet a = [1, 2]\nlet b = a\na = push(a, a)\na[0] = b\nreturn [a, b]\n}", "fn f(n) { return s.a[n] + 1 }", "fn f(n) { return zz }", "fn f(n) { return l[n] + l[0] }", "fn f(n) { return 1.5 * n > 4.5 == (n * 1.0 >= 4) }",
-        "fn f(n) {\nlet t = 0\nfor v in [1, 2.5, n] { t = t + v }\nreturn t\n}", "fn f(n) { return not (n == 2) != true }", "fn f(n) { return len(n) }", "fn f(n) { return len(\"їжак\") + n }",
+        "fn f(n) {\nlet t = 0\nfor v in [1, 2.5, n] { t = t + v }\nreturn t\n}", "fn f(n) { return not (n == 2) != true }", "fn f(n) { return [n, 1, 2] |> map(x => [x, n] |> map(y => y + x)) |> len() }",
+        "fn f(n) {\nlet x = 9\nlet l = [1, 2, 3] |> filter(x => x > n) |> map(x => x * 10 + n)\nreturn [l, x]\n}", "fn f(n) { return [1, 2] |> filter(x => n) }", "fn f(n) { return ?{1: 1, 5: 1} |> map(x => x + n) }",
+        "fn f(n) {\nif n == 5 { fail(\"п'ять: \" + n) }\nreturn n\n}", "fn f(n) { return try { h(n) } else e { e + \"!\" } }\nfn h(n) { return 10 / (n - 3) }", "fn f(n) {\ntry {\nlet q = [1][n]\nreturn q\n} else e { return e }\n}",
+        "fn f(n) { return [3, n, 1] |> sort(x => 0 - x) }", "fn f(n) { return len(n) }", "fn f(n) { return len(\"їжак\") + n }",
     ];
     for body in fns {
         for call in ["f(0)", "f(3)", "f(5)", "f(12)", "f(2.5)", "f(\"q\")", "range(0, 20) |> map(v => f(v))"] {
@@ -717,6 +720,45 @@ fn programs_with_files_modules_and_args() {
     let (c, o) = tria(&["run", "--safe", example]);
     assert!(c == 0 && o.contains("найбільше: Київ") && o.ends_with(r#"{"cities":["Київ","Львів"],"rows":3,"total":415.5}"#), "{c} {o}");
     let _ = std::fs::remove_dir_all(dir);
+}
+#[test]
+fn errors_can_be_caught() {
+    assert_eq!(out("let r = try { 1 / 0 } else e { \"було: \" + e }\nprint(r, try { 5 } else { 6 }, try { zz } else { 7 })"), "було: ділення на нуль 5 7");
+    assert_eq!(out("fn deep(n) {\nif n == 0 { fail(\"дно\") }\nlet q = [1] |> map(x => deep(n - 1))\nreturn q\n}\ntry {\nprint(\"a\")\ndeep(5)\nprint(\"ні\")\n} else err {\nprint(err, len(err))\n}\nlet k = 1\nprint(k)"), "a|дно 3|1");
+    // return, break і зміни всередині try працюють як звичайно; зроблене до помилки лишається
+    assert_eq!(out("let n = 0\nfn f() {\nfor i in range(0, 9) {\ntry {\nn = n + 1\nif i == 3 { break }\nif i % 2 == 0 { fail(i) }\n} else { n = n + 10 }\n}\ntry { return n } else { return -1 }\n}\nprint(f())"), "24");
+    assert_eq!(out("let e = 1\nprint(try { fail(\"x\") } else e { [1] |> map(v => e + v) }, e)\nprint(try { try { fail(1) } else e { fail(e + 1) } } else e { e })"), "[x1] 1|11");
+    // Змінна, яку не вдалося обчислити, лишається оголошеною
+    assert_eq!(out("let ok = false\nprint(try { v } else { \"рано\" })\nok = true\nprint(v)\nlet v = if ok { 5 } else { [][0] }"), "рано|5");
+    // Простір не падає через `let`, до якого правило не дійшло, а причина завжди та сама
+    let late = "let go = false\nspace s[x] {\na = if go { bad + worse } else { x + k }\nb = worse + bad\n}\nprint(s.a[0..2], sum(s.a[0..9999]))\nprint(try { s.b[0..2] } else e { e })\nlet worse = if go { 1 } else { [][0] }\nlet bad = if go { 1 } else { 1 / 0 }\nlet k = 1";
+    for _ in 0..8 {
+        let mut i = interp(None);
+        i.capture = Some(vec![]);
+        let e = i.run(&parse(late).unwrap()).unwrap_err();
+        let o = i.capture.unwrap();
+        assert!(o.len() == 2 && o[0] == "[1, 2, 3] 50005000" && o[1].starts_with("клітинка s.b[0]: немає елемента 0"), "{o:?}");
+        assert!(e.starts_with("Рядок 8: "), "{e}");
+    }
+    // Простір: однаково поточково, пакетом і на багатьох ядрах; залежності не губляться
+    let sp = "let d = 3\nspace s[x] {\na = try { 12 / (x - d) } else { -1 }\nb = try { b2 } else { 7 }\nb2 = b + 1\nc = try { a[x: x - 1] + [1, 2][x % 3] } else e { len(e) }\n}\n";
+    assert_eq!(out(&format!("{sp}print(s.a[0..5])\nd = 0\nprint(s.a[0..2], s.b[1])")), "[-4, -6, -12, -1, 12, 6]|[-1, 12, 6] 7");
+    let many = big(&format!("{sp}print(s.c[0..5999])\nprint(sum(s.a[0..5999]))")).unwrap();
+    let one = big(&format!("{sp}let l = []\nlet t = 0\nfor x in range(0, 6000) {{\nl = push(l, s.c[x])\nt = t + s.a[x]\n}}\nprint(l)\nprint(t)")).unwrap();
+    assert_eq!(many[0], one[0]);
+    assert!((many[1].parse::<f64>().unwrap() - one[1].parse::<f64>().unwrap()).abs() < 1e-9);
+    // Паралельна стрілка: заборонена дія всередині try не має перетворитися на запасний варіант
+    let s = "let n = 0\nfn bump(x) {\nlet a = 0\nfor i in range(0, 300) { a = (a * 31 + i * x) % 1009 }\nn = n + 1\nreturn a\n}\nlet l = range(0, 3000) |> map(x => try { bump(x) } else { -1 })\nprint(n, l |> filter(v => v == -1) |> len())";
+    assert_eq!(big(s).unwrap(), ["3000 0"]);
+    for s in ["try { 1 }", "let x = try { 1 }", "try { 1 / 0 } else { 1 / 0 }", "let x = try { fail(\"a\") } else { fail(\"b\") }", "fail()", "let try = 1", "try { let q = 1 } else { }\nprint(q)"] {
+        assert!(run(s).unwrap_err().starts_with("Рядок "), "{s}");
+    }
+}
+#[test]
+fn sort_by_arrow() {
+    assert_eq!(out("let l = [{n: \"б\", v: 2}, {n: \"а\", v: 2}, {n: \"в\", v: 1}]\nprint(l |> sort(x => x.v) |> map(x => x.n) |> join(\"\"), l |> sort(x => x.n) |> map(x => x.v), [1, 3, 2] |> sort(x => -x))"), "вба [2, 2, 1] [3, 2, 1]");
+    assert!(run("[1, 2] |> sort(x => [x])").is_err());
+    assert_eq!(out("print(sort([9007199254740993, 9007199254740992.0, 1, -0.5]))"), "[-0.5, 1, 9007199254740993, 9007199254740992]");
 }
 /// Запускає справжню команду `tria`.
 fn cli(name: &str, src: &str, args: &[&str]) -> (i32, String) {

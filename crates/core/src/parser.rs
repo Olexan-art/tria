@@ -34,13 +34,15 @@ pub enum Expr {
     Near { diag: bool, name: String, ixs: Vec<Ix>, axes: Vec<String> },
     /// `map(джерело, x => вираз)`: операція, джерело, змінна стрілки, тіло.
     Each(&'static str, Box<Expr>, Name, Box<Expr>),
+    /// `try { a } else помилка { b }`
+    Try(Box<Expr>, Option<Name>, Box<Expr>),
 }
 
 /// Аргументи виклику та необов'язкова стрілка (змінна, тіло).
 type Args = (Vec<Expr>, Option<(String, Expr)>);
 
 /// Функції, останнім аргументом яких є стрілка `x => вираз`.
-const ARROWS: &[&str] = &["map", "filter", "mark", "permute"];
+const ARROWS: &[&str] = &["map", "filter", "sort", "mark", "permute"];
 
 /// Один індекс: `5`, `0..9` або зсув по осі `час: час-1`.
 #[derive(Clone, Debug)]
@@ -75,6 +77,7 @@ pub enum Kind {
     On(String, Block),
     If(Expr, Block, Option<Block>),
     While(Expr, Block),
+    Try(Block, Option<Name>, Block),
     For(Name, Expr, Block),
     Return(Option<Expr>),
     Break,
@@ -91,7 +94,7 @@ pub enum Kind {
 const KEYWORDS: &[&str] = &[
     "let", "flow", "sync", "via", "channel", "device", "fn", "on", "if", "else", "while", "for", "in", "return",
     "break", "true", "false", "nil", "and", "or", "not",
-    "space", "burst", "import",
+    "space", "burst", "import", "try",
 ];
 const SYMS: &[&str] = &[
     "==", "!=", "<=", ">=", "=>", "|>", "?{", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "{", "}", "[", "]", ",", ":", "@", "..", ".",
@@ -344,6 +347,12 @@ impl P {
                     None
                 };
                 Kind::If(c, a, b)
+            }
+            "try" => {
+                let a = self.block()?;
+                self.want("else")?;
+                let n = if self.is("{") { None } else { Some(self.name()?.into()) };
+                Kind::Try(a, n, self.block()?)
             }
             "while" => {
                 let c = self.expr()?;
@@ -618,6 +627,26 @@ impl P {
         if self.eat("if") {
             return self.if_expr();
         }
+        if self.eat("try") {
+            self.want("{")?;
+            let a = self.expr()?;
+            self.want("}")?;
+            self.want("else")?;
+            let n = if self.is("{") { None } else { Some(self.name()?) };
+            let id = n.map(|n| {
+                self.arrow_count += 1;
+                let id = format!("{}#{}", n, self.arrow_count);
+                self.arrows.push((n, id.clone()));
+                id
+            });
+            self.want("{")?;
+            let b = self.expr()?;
+            self.want("}")?;
+            if id.is_some() {
+                self.arrows.pop();
+            }
+            return Ok(Expr::Try(Box::new(a), id.map(|i| i.into()), Box::new(b)));
+        }
         for (k, v) in [("true", Value::Bool(true)), ("false", Value::Bool(false)), ("nil", Value::Nil)] {
             if self.eat(k) {
                 return Ok(Expr::Lit(v));
@@ -727,7 +756,7 @@ pub fn each_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             each_expr(b, f);
         }),
         Expr::Un(_, a) => each_expr(a, f),
-        Expr::Bin(_, a, b) | Expr::Index(a, b) | Expr::Each(_, a, _, b) => {
+        Expr::Bin(_, a, b) | Expr::Index(a, b) | Expr::Each(_, a, _, b) | Expr::Try(a, _, b) => {
             each_expr(a, f);
             each_expr(b, f);
         }
@@ -749,6 +778,10 @@ pub fn each_in_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
                 if let Some(b) = b {
                     each_in_block(b, f);
                 }
+            }
+            Kind::Try(a, _, b) => {
+                each_in_block(a, f);
+                each_in_block(b, f);
             }
             Kind::While(c, b) | Kind::For(_, c, b) => {
                 each_expr(c, f);

@@ -18,7 +18,7 @@ const PURE: &[&str] = &[
     "len", "sum", "avg", "min", "max", "count", "any", "all", "join", "push", "range", "zeros", "linspace", "text", "type",
     "pi", "sqrt", "sin", "cos", "abs", "floor", "round", "div", "bit", "keys", "values", "has", "get", "remove", "to_json",
     "from_json", "split", "trim", "upper", "lower", "replace", "contains", "num", "slice", "sort", "expect", "chance",
-    "likely", "entropy", "qdot", "qsum", "qmean", "qmin", "qmax", "dequant", "quant8", "quant4", "size", "point",
+    "likely", "entropy", "fail", "qdot", "qsum", "qmean", "qmin", "qmax", "dequant", "quant8", "quant4", "size", "point",
 ];
 /// Після стількох відмов функція завжди йде звичайним шляхом.
 const MAX_BAILS: u32 = 3;
@@ -51,6 +51,8 @@ enum C {
     Map(Vec<(C, C)>),
     At(Box<C>, Box<C>),
     Len(Box<C>),
+    /// true = map, false = filter: джерело, комірка змінної, тіло.
+    Arrow(bool, Box<C>, usize, Box<C>),
     Call(usize, Vec<C>),
     Built(String, Vec<C>),
 }
@@ -217,6 +219,11 @@ impl Build<'_> {
             Expr::If(c, a, b) => C::If(Box::new(self.expr(c)?), Box::new(self.expr(a)?), Box::new(self.expr(b)?)),
             Expr::List(l) => C::List(self.all(l)?),
             Expr::Map(l) => C::Map(l.iter().map(|(k, v)| Some((self.expr(k)?, self.expr(v)?))).collect::<Option<_>>()?),
+            Expr::Each(op @ ("map" | "filter"), src, var, body) => {
+                let src = Box::new(self.expr(src)?);
+                let at = self.slot(var);
+                C::Arrow(*op == "map", src, at, Box::new(self.expr(body)?))
+            }
             Expr::Index(a, i) => C::At(Box::new(self.expr(a)?), Box::new(self.expr(i)?)),
             Expr::Cell(None, n, l) => C::At(Box::new(self.var(n)), Box::new(self.expr(plain_ix(l)?)?)),
             // `a.b[i]` для локальної змінної; простори й глобальні лишаються звичайному шляху
@@ -496,6 +503,26 @@ impl Run<'_> {
                     self.i.call("len", vec![v]).map_err(|_| Bail)?
                 }
             },
+            C::Arrow(map, src, at, body) => {
+                let Value::List(l) = self.get(src, b)? else { return Err(Bail) };
+                let alone = self.i.may_spread();
+                let start = std::time::Instant::now();
+                let mut out = Vec::with_capacity(if *map { l.len() } else { 0 });
+                for (k, v) in l.iter().enumerate() {
+                    self.i.tick().map_err(|_| Bail)?;
+                    // Довгу стрілку вигідніше віддати звичайному шляху: він розділить її між ядрами
+                    if alone && k > 0 && (k < 16 || k % 16 == 0) && crate::interp::worth_spreading(start.elapsed(), k, l.len()) {
+                        return Err(Bail);
+                    }
+                    self.st[b + at] = v.clone();
+                    if *map {
+                        out.push(self.get(body, b)?);
+                    } else if self.test(body, b)? {
+                        out.push(v.clone());
+                    }
+                }
+                shallow(Value::list(out))?
+            }
             C::Call(id, args) => {
                 // Аргументи одразу лягають у комірки нової функції
                 let base = self.st.len();

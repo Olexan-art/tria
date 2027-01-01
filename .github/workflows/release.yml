@@ -1,0 +1,48 @@
+# Тег v* збирає готові програми й публікує реліз із контрольними сумами
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, exe: tria.exe, name: windows-x86_64.exe, flags: "-C target-feature=+crt-static" }
+          - { os: ubuntu-22.04, exe: tria, name: linux-x86_64, flags: "" }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - name: Тег має збігатися з версією
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo test --workspace --release
+      - run: cargo build --release
+      - run: mkdir dist && cp "target/release/${{ matrix.exe }}" "dist/tria-$GITHUB_REF_NAME-${{ matrix.name }}"
+      - run: ./dist/tria-* run examples/17_errors.tria
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum tria-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "TRIA $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+        env:
+          GH_TOKEN: ${{ github.token }}
